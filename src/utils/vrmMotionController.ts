@@ -42,6 +42,19 @@ export interface VrmLayerToggles {
   lookAt: boolean;
 }
 
+export interface VrmMouthMapping {
+  useExpressionManager: boolean;
+  useBlendShapeProxy: boolean;
+  expressionNames: {
+    aa: string;
+    ih: string;
+    ou: string;
+    ee: string;
+    oh: string;
+  };
+  customMorphs?: Record<string, { mesh: THREE.Mesh; name: string }>;
+}
+
 export interface VrmMotionConfig {
   layers: VrmLayerToggles;
   idleHeadAmplitudeDeg: number; // Clamped to [0, 1.5]
@@ -292,108 +305,110 @@ export function applySeatedArmRestPose(vrm: VRM): void {
 
 // ============================================================================
 // LIP-SYNC: AnalyserNode -> VRM Mouth Shapes (aa, ih, ou, ee, oh)
-// With Attack/Release smoothing, Noise Gate, Max-Open limit, and full closure on silence.
+// Audio-driven speech band RMS (~85 Hz to 4 kHz), noise gate 0.05,
+// fast open (~0.5) / slower close (~0.25) lerp smoothing, full closure on silence.
 // ============================================================================
 export interface LipSyncConfig {
   noiseGate: number;       // default 0.05
-  maxOpenLimit: number;    // default 0.85
-  attackSmoothing: number; // default 28.0 (fast opening)
-  releaseSmoothing: number;// default 12.0 (natural smooth closure)
+  maxOpenLimit: number;    // default 0.70
+  attackSmoothing: number; // fast open ~0.5
+  releaseSmoothing: number;// slower close ~0.25
 }
 
 export class VrmLipSyncProcessor {
   private currentVowels: VrmVowelWeights = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+  private smoothedMouth = 0;
   private config: LipSyncConfig;
 
   constructor(config?: Partial<LipSyncConfig>) {
     this.config = {
       noiseGate: config?.noiseGate ?? 0.05,
       maxOpenLimit: config?.maxOpenLimit ?? 0.85,
-      attackSmoothing: config?.attackSmoothing ?? 28.0,
-      releaseSmoothing: config?.releaseSmoothing ?? 12.0,
+      attackSmoothing: config?.attackSmoothing ?? 0.5,
+      releaseSmoothing: config?.releaseSmoothing ?? 0.25,
     };
   }
 
   public update(params: {
     volume: number;
     freqData?: Uint8Array;
-    delta: number;
+    delta?: number;
     isSpeaking?: boolean;
+    sampleRate?: number;
   }): VrmVowelWeights {
-    const { volume, freqData, delta, isSpeaking = true } = params;
-    const { noiseGate, maxOpenLimit, attackSmoothing, releaseSmoothing } = this.config;
+    const { volume, freqData, isSpeaking = true, sampleRate = 44100 } = params;
+    const { noiseGate, maxOpenLimit } = this.config;
 
-    // Noise gate: if volume is below threshold or speaker is inactive, target is strictly 0
-    const isSilenced = !isSpeaking || volume <= noiseGate;
-    const effectiveVolume = isSilenced ? 0 : Math.min(1, (volume - noiseGate) / (1 - noiseGate));
+    // 1. Calculate speech band RMS volume (~85 Hz to 4 kHz) if frequency spectrum is provided
+    let rawVol = volume;
+    let lowRatio = 0.33;
+    let highRatio = 0.33;
 
-    let targetAa = 0;
-    let targetIh = 0;
-    let targetOu = 0;
-    let targetEe = 0;
-    let targetOh = 0;
+    if (freqData && freqData.length >= 16) {
+      const binWidth = sampleRate / 256;
+      const startBin = Math.max(1, Math.floor(85 / binWidth));
+      const endBin = Math.min(freqData.length - 1, Math.ceil(4000 / binWidth));
 
-    if (!isSilenced && effectiveVolume > 0) {
-      if (freqData && freqData.length >= 16) {
-        // Formant peak and mean extraction across standard speech frequency bands:
-        const getBandEnergy = (start: number, end: number) => {
-          let maxVal = 0;
-          let sumVal = 0;
-          const count = end - start + 1;
-          for (let i = start; i <= end; i++) {
-            const v = freqData[i] || 0;
-            if (v > maxVal) maxVal = v;
-            sumVal += v;
-          }
-          return 0.7 * (maxVal / 255) + 0.3 * (sumVal / count / 255);
-        };
+      let sumSq = 0;
+      let count = 0;
+      let lowEnergy = 0;
+      let midEnergy = 0;
+      let highEnergy = 0;
 
-        // Low bins 1..3 (~180 - 600 Hz): /u/, /o/
-        const lowEnergy = getBandEnergy(1, 3);
+      const midStart = Math.max(startBin + 3, Math.floor(700 / binWidth));
+      const highStart = Math.max(midStart + 3, Math.floor(1800 / binWidth));
 
-        // Mid-low bins 4..8 (~700 - 1500 Hz): /a/, /o/
-        const midLowEnergy = getBandEnergy(4, 8);
+      for (let i = startBin; i <= endBin; i++) {
+        const norm = (freqData[i] || 0) / 255.0;
+        sumSq += norm * norm;
+        count++;
 
-        // Mid-high bins 9..18 (~1600 - 3200 Hz): /i/, /e/
-        const midHighEnergy = getBandEnergy(9, 18);
+        if (i < midStart) {
+          lowEnergy += freqData[i] || 0;
+        } else if (i < highStart) {
+          midEnergy += freqData[i] || 0;
+        } else {
+          highEnergy += freqData[i] || 0;
+        }
+      }
 
-        // High bins 19..32 (~3400 - 6000 Hz): sibilance / high front
-        const highEnergy = getBandEnergy(19, 32);
+      const rms = count > 0 ? Math.sqrt(sumSq / count) : 0;
+      rawVol = Math.max(volume, rms);
 
-        targetAa = Math.min(maxOpenLimit, midLowEnergy * 1.5);
-        targetOh = Math.min(maxOpenLimit, lowEnergy * 1.3);
-        targetOu = Math.min(maxOpenLimit, lowEnergy * 0.9 + midLowEnergy * 0.3);
-        targetEe = Math.min(maxOpenLimit, midHighEnergy * 1.35);
-        targetIh = Math.min(maxOpenLimit, midHighEnergy * 0.8 + highEnergy * 0.5);
-      } else {
-        // Acoustic vowel model when only scalar volume is provided
-        targetAa = Math.min(maxOpenLimit, effectiveVolume * 0.85);
-        targetOu = Math.min(maxOpenLimit, effectiveVolume * 0.35);
-        targetOh = Math.min(maxOpenLimit, effectiveVolume * 0.45);
-        targetEe = Math.min(maxOpenLimit, effectiveVolume * 0.25);
-        targetIh = Math.min(maxOpenLimit, effectiveVolume * 0.2);
+      const totalEnergy = lowEnergy + midEnergy + highEnergy;
+      if (totalEnergy > 0) {
+        lowRatio = lowEnergy / totalEnergy;
+        highRatio = highEnergy / totalEnergy;
       }
     }
 
-    // Apply attack/release smoothing per vowel shape
-    const smoothVowel = (current: number, target: number): number => {
-      if (target <= 0.0001) {
-        // Fast clean release to 0 on silence (mouth fully closes)
-        const alpha = 1 - Math.exp(-releaseSmoothing * 1.6 * delta);
-        const next = current * (1 - alpha);
-        return next < 0.005 ? 0 : next;
-      }
-      const isAttack = target > current;
-      const speed = isAttack ? attackSmoothing : releaseSmoothing;
-      const alpha = 1 - Math.exp(-speed * delta);
-      return Math.min(maxOpenLimit, THREE.MathUtils.lerp(current, target, alpha));
-    };
+    // 2. Apply noise gate (ignore below 0.05) and small gain
+    let target = 0;
+    if (isSpeaking && rawVol > noiseGate) {
+      target = Math.min(1.0, ((rawVol - noiseGate) / (1.0 - noiseGate)) * 1.3);
+    }
 
-    this.currentVowels.aa = smoothVowel(this.currentVowels.aa, targetAa);
-    this.currentVowels.ih = smoothVowel(this.currentVowels.ih, targetIh);
-    this.currentVowels.ou = smoothVowel(this.currentVowels.ou, targetOu);
-    this.currentVowels.ee = smoothVowel(this.currentVowels.ee, targetEe);
-    this.currentVowels.oh = smoothVowel(this.currentVowels.oh, targetOh);
+    // 3. Smooth the mouth value: lerp toward target (fast open ~0.5, slower close ~0.25)
+    const lerpFactor = target > this.smoothedMouth ? 0.5 : 0.25;
+    this.smoothedMouth += (target - this.smoothedMouth) * lerpFactor;
+    if (this.smoothedMouth < 0.005) {
+      this.smoothedMouth = 0;
+    }
+
+    // 4. Map to visemes: always drive 'aa' with smoothed volume (max ~0.7), optionally blend oh/ee/ou
+    if (this.smoothedMouth <= 0) {
+      this.currentVowels.aa = 0;
+      this.currentVowels.ih = 0;
+      this.currentVowels.ou = 0;
+      this.currentVowels.ee = 0;
+      this.currentVowels.oh = 0;
+    } else {
+      this.currentVowels.aa = Math.min(maxOpenLimit, this.smoothedMouth * 0.7);
+      this.currentVowels.oh = Math.min(0.45, this.smoothedMouth * 0.38 * (0.6 + 0.4 * lowRatio));
+      this.currentVowels.ou = Math.min(0.35, this.smoothedMouth * 0.28 * (0.6 + 0.4 * lowRatio));
+      this.currentVowels.ee = Math.min(0.4, this.smoothedMouth * 0.32 * (0.6 + 0.4 * highRatio));
+      this.currentVowels.ih = Math.min(0.35, this.smoothedMouth * 0.28 * (0.6 + 0.4 * highRatio));
+    }
 
     return { ...this.currentVowels };
   }
@@ -403,6 +418,7 @@ export class VrmLipSyncProcessor {
   }
 
   public reset(): void {
+    this.smoothedMouth = 0;
     this.currentVowels = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
   }
 }
@@ -713,6 +729,112 @@ export class VrmMotionController {
   private listeningNodTimer = 0;
   private prevWasSpeaking = false;
 
+  private mouthMapping: VrmMouthMapping = {
+    useExpressionManager: true,
+    useBlendShapeProxy: false,
+    expressionNames: { aa: 'aa', ih: 'ih', ou: 'ou', ee: 'ee', oh: 'oh' },
+  };
+
+  /**
+   * On load:
+   * 1. Logs all available expressions (vrm.expressionManager.expressionMap keys) to console.
+   * 2. If the model has no aa/ih/ou/ee/oh, finds the real mouth morph targets on the face mesh
+   *    (e.g. names containing "MTH", "mouth", "jawOpen", "A", "I", "U", "E", "O") via morphTargetDictionary.
+   * 3. Prints the chosen mapping to console.
+   */
+  public initVrmExpressions(vrm: VRM): VrmMouthMapping {
+    let expressionKeys: string[] = [];
+    let useExpressionManager = false;
+    let useBlendShapeProxy = false;
+
+    if (vrm.expressionManager) {
+      useExpressionManager = true;
+      if (vrm.expressionManager.expressionMap) {
+        expressionKeys = Object.keys(vrm.expressionManager.expressionMap);
+      } else if (Array.isArray((vrm.expressionManager as any).expressions)) {
+        expressionKeys = (vrm.expressionManager as any).expressions.map((e: any) => e.expressionName);
+      } else if ((vrm.expressionManager as any).values) {
+        expressionKeys = Object.keys((vrm.expressionManager as any).values);
+      }
+    } else if ((vrm as any).blendShapeProxy) {
+      useBlendShapeProxy = true;
+      if ((vrm as any).blendShapeProxy.blendShapeGroupNames) {
+        expressionKeys = (vrm as any).blendShapeProxy.blendShapeGroupNames;
+      }
+    }
+
+    // Task 3: On load, log all available expressions (vrm.expressionManager.expressionMap keys) to console
+    console.log('[VRM Expressions] Loaded model available expressions (expressionMap keys):', expressionKeys);
+
+    const hasVrm1Vowels = ['aa', 'ih', 'ou', 'ee', 'oh'].some((v) => expressionKeys.includes(v));
+    const hasVrm0Vowels = ['a', 'i', 'u', 'e', 'o', 'A', 'I', 'U', 'E', 'O'].some((v) => expressionKeys.includes(v));
+
+    const mapping: VrmMouthMapping = {
+      useExpressionManager,
+      useBlendShapeProxy,
+      expressionNames: {
+        aa: expressionKeys.includes('aa') ? 'aa' : (expressionKeys.includes('a') ? 'a' : 'A'),
+        ih: expressionKeys.includes('ih') ? 'ih' : (expressionKeys.includes('i') ? 'i' : 'I'),
+        ou: expressionKeys.includes('ou') ? 'ou' : (expressionKeys.includes('u') ? 'u' : 'U'),
+        ee: expressionKeys.includes('ee') ? 'ee' : (expressionKeys.includes('e') ? 'e' : 'E'),
+        oh: expressionKeys.includes('oh') ? 'oh' : (expressionKeys.includes('o') ? 'o' : 'O'),
+      },
+    };
+
+    if (hasVrm1Vowels || hasVrm0Vowels) {
+      console.log('[VRM Expressions] Using VRM expression system for mouth visemes:', mapping.expressionNames);
+    } else {
+      // Find real mouth morph targets on the face mesh via morphTargetDictionary
+      const customMorphs: Record<string, { mesh: THREE.Mesh; name: string }> = {};
+      const chosenMapping: Record<string, string> = {};
+
+      vrm.scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.morphTargetDictionary && mesh.morphTargetInfluences) {
+          const dict = mesh.morphTargetDictionary;
+          const dictKeys = Object.keys(dict);
+
+          const findMatch = (candidates: string[]) => {
+            for (const cand of candidates) {
+              const exact = dictKeys.find((k) => k.toLowerCase() === cand.toLowerCase());
+              if (exact) return exact;
+              const partial = dictKeys.find((k) => k.toLowerCase().includes(cand.toLowerCase()));
+              if (partial) return partial;
+            }
+            return undefined;
+          };
+
+          if (!customMorphs.aa) {
+            const m = findMatch(['Fcl_MTH_A', 'mouth_a', 'mouthOpen', 'jawOpen', 'MTH_A', 'Mouth_A', 'A']);
+            if (m) { customMorphs.aa = { mesh, name: m }; chosenMapping.aa = `${mesh.name || 'Face'}:${m}`; }
+          }
+          if (!customMorphs.ih) {
+            const m = findMatch(['Fcl_MTH_I', 'mouth_i', 'MTH_I', 'Mouth_I', 'I']);
+            if (m) { customMorphs.ih = { mesh, name: m }; chosenMapping.ih = `${mesh.name || 'Face'}:${m}`; }
+          }
+          if (!customMorphs.ou) {
+            const m = findMatch(['Fcl_MTH_U', 'mouth_u', 'MTH_U', 'Mouth_U', 'U']);
+            if (m) { customMorphs.ou = { mesh, name: m }; chosenMapping.ou = `${mesh.name || 'Face'}:${m}`; }
+          }
+          if (!customMorphs.ee) {
+            const m = findMatch(['Fcl_MTH_E', 'mouth_e', 'MTH_E', 'Mouth_E', 'E']);
+            if (m) { customMorphs.ee = { mesh, name: m }; chosenMapping.ee = `${mesh.name || 'Face'}:${m}`; }
+          }
+          if (!customMorphs.oh) {
+            const m = findMatch(['Fcl_MTH_O', 'mouth_o', 'MTH_O', 'Mouth_O', 'O']);
+            if (m) { customMorphs.oh = { mesh, name: m }; chosenMapping.oh = `${mesh.name || 'Face'}:${m}`; }
+          }
+        }
+      });
+
+      mapping.customMorphs = customMorphs;
+      console.log('[VRM Expressions] Fallback: Model has no aa/ih/ou/ee/oh in expressionManager. Chosen face mesh morph target mapping:', chosenMapping);
+    }
+
+    this.mouthMapping = mapping;
+    return mapping;
+  }
+
   public triggerGestureEvent(gesture: GestureTag): void {
     if (gesture === 'none') {
       return;
@@ -951,68 +1073,68 @@ export class VrmMotionController {
       });
     }
 
+    // Apply expressions strictly through VRM expressionManager (v1.x) or blendShapeProxy (v0.x)
     if (vrm.expressionManager) {
-      const setExpr = (primary: string, val: number | undefined, aliases: string[] = []) => {
-        if (typeof val !== 'number') return;
-        const mgr = vrm.expressionManager!;
+      const mgr = vrm.expressionManager;
+      const setVrm1 = (primary: string, val: number, aliases: string[] = []) => {
         const clampedVal = THREE.MathUtils.clamp(val, 0, 1);
-        const allNames = [primary, ...aliases];
-        let applied = false;
-
-        for (const n of allNames) {
+        for (const n of [primary, ...aliases]) {
           if (typeof mgr.getExpression === 'function') {
             if (mgr.getExpression(n)) {
               mgr.setValue(n, clampedVal);
-              applied = true;
+              return;
             }
           } else if (typeof mgr.setValue === 'function') {
             mgr.setValue(n, clampedVal);
-            applied = true;
+            return;
           }
         }
 
-        // Case-insensitive expression search fallback
-        if (!applied && Array.isArray(mgr.expressions)) {
-          const lower = primary.toLowerCase();
-          for (const expr of mgr.expressions) {
-            if (expr && typeof expr.expressionName === 'string' && expr.expressionName.toLowerCase() === lower) {
-              expr.weight = clampedVal;
-              applied = true;
-              break;
+        // If fallback morph targets mapped on face mesh
+        if (this.mouthMapping?.customMorphs) {
+          const custom = this.mouthMapping.customMorphs[primary];
+          if (custom?.mesh?.morphTargetInfluences && custom.mesh.morphTargetDictionary) {
+            const idx = custom.mesh.morphTargetDictionary[custom.name];
+            if (typeof idx === 'number' && custom.mesh.morphTargetInfluences[idx] !== undefined) {
+              custom.mesh.morphTargetInfluences[idx] = clampedVal;
+              return;
             }
           }
-        }
-
-        // Direct mesh morph target fallback for VRMs without registered expression bindings
-        if (!applied) {
-          vrm.scene.traverse((obj) => {
-            const mesh = obj as THREE.Mesh;
-            if (mesh.morphTargetDictionary && mesh.morphTargetInfluences) {
-              for (const n of allNames) {
-                const idx = mesh.morphTargetDictionary[n];
-                if (typeof idx === 'number' && mesh.morphTargetInfluences[idx] !== undefined) {
-                  mesh.morphTargetInfluences[idx] = clampedVal;
-                }
-              }
-            }
-          });
         }
       };
 
-      setExpr('blink', currentBlink, ['Blink', 'blinkLeft', 'blinkRight', 'Fcl_EYE_Close']);
-      // 5 standard VRM vowel mouth shapes with VRM 0.0, VRoid, and viseme fallbacks
-      setExpr('aa', currentVowels.aa, ['a', 'A', 'Fcl_MTH_A', 'mouthOpen', 'jawOpen', 'viseme_aa']);
-      setExpr('ih', currentVowels.ih, ['i', 'I', 'Fcl_MTH_I', 'viseme_I', 'viseme_ih']);
-      setExpr('ou', currentVowels.ou, ['u', 'U', 'Fcl_MTH_U', 'viseme_U', 'viseme_ou']);
-      setExpr('ee', currentVowels.ee, ['e', 'E', 'Fcl_MTH_E', 'viseme_E', 'viseme_ee']);
-      setExpr('oh', currentVowels.oh, ['o', 'O', 'Fcl_MTH_O', 'viseme_O', 'viseme_oh']);
+      // 5 standard VRM 1.0 vowel mouth shapes
+      setVrm1(this.mouthMapping.expressionNames.aa || 'aa', currentVowels.aa, ['a', 'A', 'Fcl_MTH_A', 'mouthOpen', 'jawOpen']);
+      setVrm1(this.mouthMapping.expressionNames.ih || 'ih', currentVowels.ih, ['i', 'I', 'Fcl_MTH_I']);
+      setVrm1(this.mouthMapping.expressionNames.ou || 'ou', currentVowels.ou, ['u', 'U', 'Fcl_MTH_U']);
+      setVrm1(this.mouthMapping.expressionNames.ee || 'ee', currentVowels.ee, ['e', 'E', 'Fcl_MTH_E']);
+      setVrm1(this.mouthMapping.expressionNames.oh || 'oh', currentVowels.oh, ['o', 'O', 'Fcl_MTH_O']);
 
-      // Emotions with VRM 0.0 fallbacks
-      setExpr('happy', currentEmotions.happy, ['joy', 'Joy', 'Fcl_ALL_Joy']);
-      setExpr('neutral', currentEmotions.neutral, ['Neutral', 'Fcl_ALL_Neutral']);
-      setExpr('surprised', currentEmotions.surprised, ['Surprised', 'Fcl_ALL_Surprised']);
-      setExpr('concerned', currentEmotions.concerned, ['sad', 'sorrow', 'Sad', 'Sorrow', 'Fcl_ALL_Sorrow']);
-      setExpr('serious', currentEmotions.serious, ['angry', 'Angry', 'Fcl_ALL_Angry']);
+      // Blinking & Emotions
+      setVrm1('blink', currentBlink, ['Blink', 'blinkLeft', 'blinkRight', 'Fcl_EYE_Close']);
+      setVrm1('happy', currentEmotions.happy, ['joy', 'Joy', 'Fcl_ALL_Joy']);
+      setVrm1('neutral', currentEmotions.neutral, ['Neutral', 'Fcl_ALL_Neutral']);
+      setVrm1('surprised', currentEmotions.surprised, ['Surprised', 'Fcl_ALL_Surprised']);
+      setVrm1('concerned', currentEmotions.concerned, ['sad', 'sorrow', 'Sad', 'Sorrow', 'Fcl_ALL_Sorrow']);
+      setVrm1('serious', currentEmotions.serious, ['angry', 'Angry', 'Fcl_ALL_Angry']);
+    } else if ((vrm as any).blendShapeProxy) {
+      // v0.x: vrm.blendShapeProxy.setValue(VRMSchema.BlendShapePresetName.A / I / U / E / O, value)
+      const proxy = (vrm as any).blendShapeProxy;
+      try {
+        proxy.setValue('A', currentVowels.aa);
+        proxy.setValue('I', currentVowels.ih);
+        proxy.setValue('U', currentVowels.ou);
+        proxy.setValue('E', currentVowels.ee);
+        proxy.setValue('O', currentVowels.oh);
+        proxy.setValue('Blink', currentBlink);
+        proxy.setValue('Joy', currentEmotions.happy);
+        proxy.setValue('Neutral', currentEmotions.neutral);
+        proxy.setValue('Surprised', currentEmotions.surprised);
+        proxy.setValue('Sorrow', currentEmotions.concerned);
+        proxy.setValue('Angry', currentEmotions.serious);
+      } catch (err) {
+        console.warn('[blendShapeProxy] error:', err);
+      }
     }
 
     order.push('procedural');

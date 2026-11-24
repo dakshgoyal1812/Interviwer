@@ -362,6 +362,10 @@ function InterviewWorkspace() {
         },
         onSpeakingStateChange: (speaking) => {
           setInterviewerState(speaking ? 'Speaking' : 'Listening');
+          audioLipSyncBridge.setSpeaking(speaking);
+          if (!speaking) {
+            audioLipSyncBridge.reset();
+          }
           const provider = streamingPlayerRef.current?.getTelemetry().lastProvider;
           if (provider) setTtsLastProviderUsed(provider);
         },
@@ -372,6 +376,7 @@ function InterviewWorkspace() {
   }, [browserFallbackSpeak]);
 
   const triggerBargeIn = useCallback(() => {
+    audioLipSyncBridge.setSpeaking(false);
     audioLipSyncBridge.reset();
     const player = streamingPlayerRef.current;
     if (player) {

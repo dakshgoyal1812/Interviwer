@@ -1,5 +1,5 @@
 import type { SpeechChunk, SpeechLang } from './speechChunker';
-import { audioLipSyncBridge } from './audioLipSyncBridge';
+import { audioLipSyncBridge, getSharedAudioContext, getSharedAnalyser } from './audioLipSyncBridge';
 
 export interface AudioBufferLike {
   readonly duration: number;
@@ -418,7 +418,7 @@ export class StreamingTtsPlayer {
 
   private async ensureAudioGraph(): Promise<AudioContextLike> {
     if (!this.audioCtx || this.audioCtx.state === 'closed') {
-      this.audioCtx = this.createAudioContextFn();
+      this.audioCtx = (typeof window !== 'undefined' ? getSharedAudioContext() : this.createAudioContextFn()) as any;
       this.masterGain = null;
       this.analyser = null;
     }
@@ -428,8 +428,9 @@ export class StreamingTtsPlayer {
     if (!this.masterGain || !this.analyser) {
       const gain = this.audioCtx.createGain();
       gain.gain.setValueAtTime(1, this.audioCtx.currentTime);
-      const analyser = this.audioCtx.createAnalyser();
+      const analyser = (typeof window !== 'undefined' ? getSharedAnalyser() : this.audioCtx.createAnalyser()) as any;
       analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.6;
       gain.connect(analyser);
       analyser.connect(this.audioCtx.destination);
       this.masterGain = gain;
@@ -682,11 +683,8 @@ export class StreamingTtsPlayer {
         return;
       }
       this.analyser.getByteFrequencyData(freqData);
-      let sum = 0;
-      const bins = Math.min(34, Math.max(1, freqData.length - 2));
-      for (let i = 2; i < 2 + bins; i++) sum += freqData[i];
-      const avg = sum / bins / 255;
-      const vol = Math.min(1, avg * 2.2);
+      const sampleRate = (this.audioCtx as any)?.sampleRate || 44100;
+      const vol = audioLipSyncBridge.processSpeechBandRms(freqData, sampleRate);
       audioLipSyncBridge.setFrame(vol, freqData, true);
       this.onLipSyncVolume?.(vol);
       this.onLipSyncFreqData?.(freqData, vol);

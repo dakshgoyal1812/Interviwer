@@ -652,6 +652,7 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
         vrm.lookAt.target = cameraRef.current;
       }
       motionControllerRef.current.resetHeadAndGaze(vrm);
+      motionControllerRef.current.initVrmExpressions(vrm);
 
       // Place VRM seated in the executive chair behind the desk
       vrm.scene.position.set(0, 0, -0.12);
