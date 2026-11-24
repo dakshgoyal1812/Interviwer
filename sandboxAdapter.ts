@@ -589,7 +589,7 @@ async function pistonSlugAvailable(baseUrl: string, slug: string): Promise<boole
   if (!pistonRuntimesCache || Date.now() - pistonRuntimesCache.at > 10 * 60_000) {
     try {
       const resp = await fetch(`${baseUrl.replace(/\/$/, '')}/runtimes`, {
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(4000),
       });
       const runtimes = (await resp.json()) as Array<{ language: string; aliases?: string[] }>;
       const slugs = new Set<string>();
@@ -701,7 +701,7 @@ async function executeOnPiston(
       compile_timeout: 10000,
       run_timeout: 8000,
     }),
-    signal: AbortSignal.timeout(30000),
+    signal: AbortSignal.timeout(7000),
   });
 
   if (!resp.ok) {
@@ -835,7 +835,7 @@ async function executeOnJudge0(
         stdin: Buffer.from(buildCombinedStdin(problem.testCases), 'utf8').toString('base64'),
         cpu_time_limit: 8,
       }),
-      signal: AbortSignal.timeout(30000),
+      signal: AbortSignal.timeout(7000),
     }
   );
 

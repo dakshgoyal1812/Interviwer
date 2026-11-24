@@ -1,7 +1,14 @@
 export type InterviewMode = 'HR' | 'Technical' | 'DSA';
 export type DifficultyLevel = 'Easy' | 'Medium' | 'Hard';
 export type InterviewerState = 'Idle' | 'Listening' | 'Thinking' | 'Speaking' | 'Evaluating';
-export type MoodTag = 'neutral' | 'happy' | 'serious' | 'encouraging' | 'thinking';
+export type MoodTag =
+  | 'neutral'
+  | 'happy'
+  | 'serious'
+  | 'encouraging'
+  | 'thinking'
+  | 'concerned'
+  | 'surprised';
 export type GestureTag = 'nod' | 'head_tilt' | 'bow' | 'explain' | 'none';
 
 export interface PerformanceWeights {
@@ -57,8 +64,15 @@ export interface ObservablePresentationResult {
   disclaimer: string;
 }
 
+export interface SpokenSentenceTag {
+  text: string;
+  lang: 'en' | 'hi';
+  instructions?: string;
+}
+
 export interface AdaptiveTurnOutput {
   spoken_reply: string;
+  spoken_sentences?: SpokenSentenceTag[];
   mood_tag: MoodTag;
   gesture_tag: GestureTag;
   score_for_answer: number;
@@ -330,28 +344,21 @@ export function getAvatarAnimationParams(
   headTiltRadians: number;
   breathingRate: number;
 } {
-  let nodFrequency = 0.4;
-  let nodAmplitude = 0.02;
+  let nodFrequency = 0;
+  let nodAmplitude = 0;
   let eyeBlinkIntervalSeconds = 3.8;
   let smileWeight = 0.15;
   let browFurrowWeight = 0;
   let headTiltRadians = 0;
-  let breathingRate = 1.1;
+  let breathingRate = 0.2;
 
   if (state === 'Listening') {
-    nodFrequency = 1.6;
-    nodAmplitude = 0.065;
     eyeBlinkIntervalSeconds = 3.2;
   } else if (state === 'Thinking' || state === 'Evaluating') {
-    nodFrequency = 0.3;
-    nodAmplitude = 0.015;
-    headTiltRadians = 0.08;
     browFurrowWeight = 0.35;
-    eyeBlinkIntervalSeconds = 2.4;
+    eyeBlinkIntervalSeconds = 2.8;
   } else if (state === 'Speaking') {
-    nodFrequency = 1.2;
-    nodAmplitude = 0.04;
-    breathingRate = 1.45;
+    breathingRate = 0.25;
   }
 
   if (mood === 'happy' || mood === 'encouraging') {
@@ -363,12 +370,18 @@ export function getAvatarAnimationParams(
   } else if (mood === 'thinking') {
     smileWeight = 0.05;
     browFurrowWeight = 0.3;
-    headTiltRadians = 0.09;
+  } else if (mood === 'concerned') {
+    smileWeight = 0.0;
+    browFurrowWeight = 0.45;
+  } else if (mood === 'surprised') {
+    smileWeight = 0.2;
+    browFurrowWeight = 0.1;
   }
 
+  // Nods and tilts apply only on discrete gesture events (never continuously)
   if (gesture === 'nod') {
-    nodAmplitude = Math.max(nodAmplitude, 0.085);
-    nodFrequency = Math.max(nodFrequency, 2.0);
+    nodAmplitude = 0.085;
+    nodFrequency = 2.0;
   } else if (gesture === 'head_tilt') {
     headTiltRadians = 0.14;
   } else if (gesture === 'bow') {

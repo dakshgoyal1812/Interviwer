@@ -80,4 +80,11 @@ test('getAvatarAnimationParams maps Listening and Speaking states to VRM paramet
 
   const thinking = getAvatarAnimationParams('Thinking', 'thinking', 'head_tilt');
   assert.ok(thinking.headTiltRadians > 0.1);
+
+  for (const state of ['Idle', 'Listening', 'Thinking', 'Speaking', 'Evaluating'] as const) {
+    const calm = getAvatarAnimationParams(state, 'neutral', 'none');
+    assert.equal(calm.nodAmplitude, 0);
+    assert.equal(calm.nodFrequency, 0);
+    assert.equal(calm.headTiltRadians, 0);
+  }
 });

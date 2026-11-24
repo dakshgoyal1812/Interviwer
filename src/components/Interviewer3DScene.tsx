@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
@@ -10,6 +10,16 @@ import {
   GestureTag,
   getAvatarAnimationParams,
 } from '../utils/interviewRules';
+import {
+  applySeatedArmRestPose,
+  createSeatedIdleClip,
+  DEFAULT_VRM_MOTION_CONFIG,
+  VrmMotionConfig,
+  VrmMotionController,
+  VrmMotionTelemetry,
+} from '../utils/vrmMotionController';
+import { audioLipSyncBridge } from '../utils/audioLipSyncBridge';
+import { VrmDebugPanel } from './VrmDebugPanel';
 import { InterviewerPersona } from '../data/seedData';
 
 export interface Interviewer3DSceneProps {
@@ -17,7 +27,9 @@ export interface Interviewer3DSceneProps {
   interviewerState: InterviewerState;
   moodTag: MoodTag;
   gestureTag: GestureTag;
+  gestureEventSeq?: number;
   lipSyncVolume: number; // 0.0 to 1.0 driven by Web Audio API AnalyserNode
+  lipSyncFreqData?: Uint8Array;
   customVrmUrl?: string | null;
   customRoomGlbUrl?: string | null;
   cameraPreset?: 'desk' | 'closeup' | 'wide';
@@ -82,7 +94,9 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
   interviewerState,
   moodTag,
   gestureTag,
+  gestureEventSeq = 0,
   lipSyncVolume,
+  lipSyncFreqData,
   customVrmUrl = '/models/interviewer.vrm',
   customRoomGlbUrl,
   cameraPreset = 'desk',
@@ -90,13 +104,33 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
 }) => {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
 
+  const [debugOpen, setDebugOpen] = useState(false);
+  const [debugConfig, setDebugConfig] = useState<VrmMotionConfig>(DEFAULT_VRM_MOTION_CONFIG);
+  const [telemetry, setTelemetry] = useState<VrmMotionTelemetry | null>(null);
+
+  const debugConfigRef = useRef<VrmMotionConfig>(debugConfig);
+  const debugOpenRef = useRef<boolean>(debugOpen);
+  useEffect(() => {
+    debugConfigRef.current = debugConfig;
+  }, [debugConfig]);
+  useEffect(() => {
+    debugOpenRef.current = debugOpen;
+  }, [debugOpen]);
+
+  const onModelStatusChangeRef = useRef(onModelStatusChange);
+  useEffect(() => {
+    onModelStatusChangeRef.current = onModelStatusChange;
+  }, [onModelStatusChange]);
+
   // Store latest mutable props in refs so React HUD updates never recreate the WebGL context
   const stateRef = useRef({
     persona,
     interviewerState,
     moodTag,
     gestureTag,
+    gestureEventSeq,
     lipSyncVolume,
+    lipSyncFreqData,
     cameraPreset,
   });
 
@@ -106,15 +140,56 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
       interviewerState,
       moodTag,
       gestureTag,
+      gestureEventSeq,
       lipSyncVolume,
+      lipSyncFreqData,
       cameraPreset,
     };
-  }, [persona, interviewerState, moodTag, gestureTag, lipSyncVolume, cameraPreset]);
+  }, [
+    persona,
+    interviewerState,
+    moodTag,
+    gestureTag,
+    gestureEventSeq,
+    lipSyncVolume,
+    lipSyncFreqData,
+    cameraPreset,
+  ]);
 
   const sceneRef = useRef<THREE.Scene | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const vrmRef = useRef<VRM | null>(null);
+  const mixerRef = useRef<THREE.AnimationMixer | null>(null);
+  const motionControllerRef = useRef<VrmMotionController>(new VrmMotionController());
   const roomGroupRef = useRef<THREE.Group | null>(null);
   const keyLightRef = useRef<THREE.SpotLight | null>(null);
+
+  // Trigger one-shot nods/tilts strictly on discrete events
+  const prevGestureRef = useRef<{ tag: GestureTag; seq: number }>({
+    tag: gestureTag,
+    seq: gestureEventSeq,
+  });
+  useEffect(() => {
+    const prev = prevGestureRef.current;
+    const seqChanged = gestureEventSeq !== prev.seq;
+    const tagActivated = gestureTag !== 'none' && gestureTag !== prev.tag;
+    if ((seqChanged || tagActivated) && gestureTag !== 'none') {
+      motionControllerRef.current.triggerGestureEvent(gestureTag);
+    }
+    prevGestureRef.current = { tag: gestureTag, seq: gestureEventSeq };
+  }, [gestureTag, gestureEventSeq]);
+
+  const handleTriggerDebugGesture = useCallback((gesture: GestureTag) => {
+    motionControllerRef.current.triggerGestureEvent(gesture);
+  }, []);
+
+  const handleResetPose = useCallback(() => {
+    const vrm = vrmRef.current;
+    motionControllerRef.current.resetHeadAndGaze(vrm);
+    if (vrm) {
+      applySeatedArmRestPose(vrm);
+    }
+  }, []);
 
   useEffect(() => {
     const container = canvasMountRef.current;
@@ -165,6 +240,7 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
     // 3. Camera & Damped OrbitControls
     const camera = new THREE.PerspectiveCamera(36, width / height, 0.1, 60);
     camera.position.set(0, 1.42, 2.35);
+    cameraRef.current = camera;
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
@@ -369,17 +445,6 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
       renderer.compile(scene, camera);
     }
 
-    // Pointer tracking for subtle eye / head gaze alignment
-    const pointerNdc = { x: 0, y: 0 };
-    const onPointerMove = (e: MouseEvent) => {
-      const rect = renderer.domElement.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-        pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-      }
-    };
-    window.addEventListener('mousemove', onPointerMove);
-
     const onResize = () => {
       if (!container) return;
       const w = container.clientWidth || 960;
@@ -395,12 +460,39 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
     });
     resizeObserver.observe(container);
 
+    // Camera preset transitions yield immediately if user drags OrbitControls
+    let prevCamPreset = stateRef.current.cameraPreset;
+    let camPresetAnimating = false;
+    const onControlsStart = () => {
+      camPresetAnimating = false;
+    };
+    controls.addEventListener('start', onControlsStart);
+
     // 6. Frame-Rate Independent Animation Loop for VRM Only
     let frameId = 0;
     let unmounted = false;
     const clock = new THREE.Clock();
     let blinkTimer = 0;
     let isBlinking = false;
+    let smoothedMouthOpen = 0;
+    let lastTelemetryPushTime = -1;
+
+    // Expose live read-only/debug inspection handle for automated tests & dev tooling
+    (window as any).__VRM_DEBUG__ = {
+      isVrmLoaded: () => Boolean(vrmRef.current),
+      getTelemetry: () => motionControllerRef.current.getTelemetry(),
+      getConfig: () => debugConfigRef.current,
+      setConfig: (patch: Partial<VrmMotionConfig>) => {
+        setDebugConfig((prev) => ({
+          ...prev,
+          ...patch,
+          layers: patch.layers ? { ...prev.layers, ...patch.layers } : prev.layers,
+        }));
+      },
+      triggerGesture: (gesture: GestureTag) => {
+        motionControllerRef.current.triggerGestureEvent(gesture);
+      },
+    };
 
     function afterDraw(cb: () => void) {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -432,9 +524,18 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
         cameraPreset: curPreset,
       } = stateRef.current;
 
-      const animParams = getAvatarAnimationParams(curState, curMood, curGesture);
+      const bridgeFrame = audioLipSyncBridge.getFrame();
+      const effectiveLipVol = bridgeFrame.active ? bridgeFrame.volume : curLipVol;
+      const effectiveFreqData = bridgeFrame.active ? bridgeFrame.freqData : stateRef.current.lipSyncFreqData;
+      const effectiveInterviewerState = bridgeFrame.active && curState !== 'Speaking' ? 'Speaking' : curState;
 
-      // Smooth Camera Preset Damping
+      const animParams = getAvatarAnimationParams(effectiveInterviewerState, curMood, curGesture);
+
+      // Smooth Camera Preset Damping (moves camera only when preset switches)
+      if (curPreset !== prevCamPreset) {
+        prevCamPreset = curPreset;
+        camPresetAnimating = true;
+      }
       if (curPreset === 'closeup') {
         _targetCamPos.set(0, 1.48, 1.65);
         _targetLookAt.set(0, 1.42, 0);
@@ -446,63 +547,38 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
         _targetLookAt.set(0, 1.26, 0);
       }
       const dampAlpha = 1 - Math.exp(-3.5 * delta);
+      if (camPresetAnimating) {
+        camera.position.lerp(_targetCamPos, dampAlpha);
+        if (camera.position.distanceToSquared(_targetCamPos) < 0.0001) {
+          camera.position.copy(_targetCamPos);
+          camPresetAnimating = false;
+        }
+      }
       _currentLookAt.lerp(_targetLookAt, dampAlpha);
       controls.target.copy(_currentLookAt);
       controls.update();
 
-      // Blink State Machine
-      blinkTimer += delta;
-      if (!isBlinking && blinkTimer >= animParams.eyeBlinkIntervalSeconds) {
-        isBlinking = true;
-        blinkTimer = 0;
-      } else if (isBlinking && blinkTimer >= 0.14) {
-        isBlinking = false;
-        blinkTimer = 0;
-      }
-      const blinkValue = isBlinking ? Math.sin((blinkTimer / 0.14) * Math.PI) : 0;
-
-      // Lip-sync mouth open factor (combines Web Audio Analyser volume + procedural speaking cadence)
-      const speakingOsc =
-        curState === 'Speaking'
-          ? 0.25 + 0.35 * Math.abs(Math.sin(elapsed * 11.5)) * Math.abs(Math.cos(elapsed * 6.2))
-          : 0.04;
-      const mouthOpen = Math.min(1, Math.max(curLipVol * 1.4, speakingOsc));
-
-      // Update VRM Avatar exclusively
+      // Update VRM Avatar strictly in order: mixer -> procedural -> vrm.lookAt -> vrm.update(delta)
+      // Runs complete procedural lip-sync (aa, ih, ou, ee, oh), emotion blend, blink, breathing & states
       const vrm = vrmRef.current;
       if (vrm) {
-        vrm.update(delta);
+        const frameTelemetry = motionControllerRef.current.stepFrame({
+          vrm,
+          mixer: mixerRef.current,
+          camera,
+          delta,
+          elapsed,
+          config: debugConfigRef.current,
+          interviewerState: effectiveInterviewerState,
+          moodTag: curMood,
+          gestureTag: curGesture,
+          lipSyncVolume: effectiveLipVol,
+          lipSyncFreqData: effectiveFreqData,
+        });
 
-        // Expressions (Lip-sync, Blink, Mood)
-        if (vrm.expressionManager) {
-          vrm.expressionManager.setValue('blink', blinkValue);
-          vrm.expressionManager.setValue('aa', mouthOpen * 0.85);
-          vrm.expressionManager.setValue('ou', mouthOpen * 0.3);
-          vrm.expressionManager.setValue('happy', animParams.smileWeight * 0.6);
-        }
-
-        // Head Gaze & Nodding Kinematics
-        const headNode = vrm.humanoid?.getNormalizedBoneNode('head');
-        if (headNode) {
-          const targetPitch =
-            Math.sin(elapsed * animParams.nodFrequency * Math.PI * 2) * animParams.nodAmplitude +
-            pointerNdc.y * 0.06;
-          const targetYaw = pointerNdc.x * 0.12;
-          headNode.rotation.x = THREE.MathUtils.damp(headNode.rotation.x, targetPitch, 6, delta);
-          headNode.rotation.y = THREE.MathUtils.damp(headNode.rotation.y, targetYaw, 6, delta);
-          headNode.rotation.z = THREE.MathUtils.damp(
-            headNode.rotation.z,
-            animParams.headTiltRadians,
-            5,
-            delta
-          );
-        }
-
-        // Natural subtle breathing motion on spine / chest
-        const spineNode = vrm.humanoid?.getNormalizedBoneNode('spine');
-        if (spineNode) {
-          const breath = Math.sin(elapsed * animParams.breathingRate * 2) * 0.015;
-          spineNode.rotation.x = THREE.MathUtils.damp(spineNode.rotation.x, breath, 4, delta);
+        if (debugOpenRef.current && elapsed - lastTelemetryPushTime >= 0.1) {
+          lastTelemetryPushTime = elapsed;
+          setTelemetry(frameTelemetry);
         }
       }
 
@@ -520,7 +596,8 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
       unmounted = true;
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
-      window.removeEventListener('mousemove', onPointerMove);
+      delete (window as any).__VRM_DEBUG__;
+      controls.removeEventListener('start', onControlsStart);
       window.removeEventListener('resize', onResize);
       resizeObserver.disconnect();
       controls.dispose();
@@ -534,77 +611,95 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
     const scene = sceneRef.current;
     if (!scene) return;
 
+    let cancelled = false;
     const loader = new GLTFLoader();
     loader.register((parser) => new VRMLoaderPlugin(parser));
-    onModelStatusChange?.('Loading interviewer.vrm into Executive Room...');
+    onModelStatusChangeRef.current?.('Loading interviewer.vrm into Executive Room...');
+
+    const attachVrmModel = (gltf: { scene: THREE.Group; userData: Record<string, any> }): boolean => {
+      const vrm = gltf.userData.vrm as VRM | undefined;
+      if (!vrm) return false;
+
+      VRMUtils.removeUnnecessaryVertices(gltf.scene);
+      VRMUtils.combineSkeletons(gltf.scene);
+      VRMUtils.rotateVRM0(vrm);
+
+      // Remove old VRM and mixer if present
+      if (mixerRef.current) {
+        mixerRef.current.stopAllAction();
+        mixerRef.current = null;
+      }
+      if (vrmRef.current) {
+        scene.remove(vrmRef.current.scene);
+      }
+
+      // Seated arm rest pose + clean bone-owned AnimationMixer for arms only
+      try {
+        applySeatedArmRestPose(vrm);
+        const mixer = new THREE.AnimationMixer(vrm.scene);
+        const idleClip = createSeatedIdleClip(vrm);
+        if (idleClip) {
+          mixer.clipAction(idleClip).play();
+        }
+        mixerRef.current = mixer;
+      } catch {
+        /* best effort */
+      }
+
+      // Configure vrm.lookAt: explicit manual step before vrm.update(delta), target = camera
+      if (vrm.lookAt) {
+        vrm.lookAt.autoUpdate = false;
+        vrm.lookAt.target = cameraRef.current;
+      }
+      motionControllerRef.current.resetHeadAndGaze(vrm);
+
+      // Place VRM seated in the executive chair behind the desk
+      vrm.scene.position.set(0, 0, -0.12);
+      scene.add(vrm.scene);
+      vrmRef.current = vrm;
+      onModelStatusChangeRef.current?.('Waguri VRM Model Active in Executive Room');
+      return true;
+    };
 
     loader.load(
       vrmUrl,
       (gltf) => {
-        const vrm = gltf.userData.vrm as VRM | undefined;
-        if (!vrm) {
-          onModelStatusChange?.('Could not parse VRM model');
-          return;
+        if (cancelled) return;
+        if (!attachVrmModel(gltf)) {
+          onModelStatusChangeRef.current?.('Could not parse VRM model');
         }
-
-        VRMUtils.removeUnnecessaryVertices(gltf.scene);
-        VRMUtils.combineSkeletons(gltf.scene);
-        VRMUtils.rotateVRM0(vrm);
-        vrm.scene.rotation.y = 0;
-
-        // Natural interviewer seated pose behind the executive desk
-        try {
-          const leftArm = vrm.humanoid?.getNormalizedBoneNode('leftUpperArm');
-          const rightArm = vrm.humanoid?.getNormalizedBoneNode('rightUpperArm');
-          const leftElbow = vrm.humanoid?.getNormalizedBoneNode('leftLowerArm');
-          const rightElbow = vrm.humanoid?.getNormalizedBoneNode('rightLowerArm');
-          if (leftArm) leftArm.rotation.z = -1.15;
-          if (rightArm) rightArm.rotation.z = 1.15;
-          if (leftElbow) leftElbow.rotation.y = -0.25;
-          if (rightElbow) rightElbow.rotation.y = 0.25;
-        } catch {
-          /* best effort */
-        }
-
-        // Remove old VRM if present
-        if (vrmRef.current) {
-          scene.remove(vrmRef.current.scene);
-        }
-
-        // Place VRM seated in the executive chair behind the desk
-        vrm.scene.position.set(0, 0, -0.12);
-        scene.add(vrm.scene);
-        vrmRef.current = vrm;
-        onModelStatusChange?.('Waguri VRM Model Active in Executive Room');
       },
       undefined,
       (err) => {
+        if (cancelled) return;
         console.warn('VRM load error from', vrmUrl, err);
-        // Fallback to /interviewer.vrm if /models/interviewer.vrm had an issue
         if (vrmUrl !== '/interviewer.vrm') {
           loader.load(
             '/interviewer.vrm',
             (gltf) => {
-              const vrm = gltf.userData.vrm as VRM | undefined;
-              if (vrm) {
-                VRMUtils.removeUnnecessaryVertices(gltf.scene);
-                VRMUtils.combineSkeletons(gltf.scene);
-                VRMUtils.rotateVRM0(vrm);
-                vrm.scene.position.set(0, 0, -0.12);
-                scene.add(vrm.scene);
-                vrmRef.current = vrm;
-                onModelStatusChange?.('Waguri VRM Model Active in Executive Room');
+              if (!cancelled) {
+                attachVrmModel(gltf);
               }
             },
             undefined,
             () => {
-              onModelStatusChange?.('Upload your .vrm model anytime using the VRM uploader');
+              if (!cancelled) {
+                onModelStatusChangeRef.current?.(
+                  'Upload your .vrm model anytime using the VRM uploader'
+                );
+              }
             }
           );
+        } else {
+          onModelStatusChangeRef.current?.('Upload your .vrm model anytime using the VRM uploader');
         }
       }
     );
-  }, [customVrmUrl, onModelStatusChange]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [customVrmUrl]);
 
   // Load Custom Room GLB if user uploads an additional room asset
   useEffect(() => {
@@ -615,21 +710,32 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
       (gltf) => {
         if (!roomGroupRef.current) return;
         roomGroupRef.current.add(gltf.scene);
-        onModelStatusChange?.('Custom Interview Room GLB Combined');
+        onModelStatusChangeRef.current?.('Custom Interview Room GLB Combined');
       },
       undefined,
       () => {
-        onModelStatusChange?.('Room GLB load failed — Studio Room Active');
+        onModelStatusChangeRef.current?.('Room GLB load failed — Studio Room Active');
       }
     );
-  }, [customRoomGlbUrl, onModelStatusChange]);
+  }, [customRoomGlbUrl]);
 
   return (
-    <div
-      ref={canvasMountRef}
-      data-testid="interviewer-3d-canvas"
-      className="w-full h-full relative overflow-hidden bg-[#070b16]"
-      aria-label="3D AI Interviewer Viewport"
-    />
+    <div className="w-full h-full relative overflow-hidden bg-[#070b16]">
+      <div
+        ref={canvasMountRef}
+        data-testid="interviewer-3d-canvas"
+        className="w-full h-full"
+        aria-label="3D AI Interviewer Viewport"
+      />
+      <VrmDebugPanel
+        open={debugOpen}
+        onToggleOpen={() => setDebugOpen((v) => !v)}
+        config={debugConfig}
+        onChangeConfig={setDebugConfig}
+        telemetry={telemetry}
+        onTriggerGesture={handleTriggerDebugGesture}
+        onResetPose={handleResetPose}
+      />
+    </div>
   );
 };

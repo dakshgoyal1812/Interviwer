@@ -1,13 +1,28 @@
 import express from 'express';
+import fs from 'fs';
 import { createServer } from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { WebSocketServer } from 'ws';
-import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { GoogleGenAI, Modality, ThinkingLevel, Type, LiveServerMessage } from '@google/genai';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { executeInSandbox } from './sandboxAdapter.ts';
+import {
+  ApiKeyPool,
+  DEFAULT_VOICE_PRESET_ID,
+  TaggedSentence,
+  TtsLang,
+  createTtsOrchestrator,
+  getPublicVoicePresets,
+  loadApiKeysFromEnv,
+  normalizeTaggedSentences,
+} from './ttsProviders.ts';
+import { createFillerCache, streamInterviewTurn } from './streamingTurnService.ts';
+import {
+  detectChunkLanguage,
+  extractTagsAndSanitizeForTts,
+} from './src/utils/speechChunker.ts';
 import {
   INTERVIEWER_PERSONAS,
   SEED_QUESTION_BANK,
@@ -33,66 +48,60 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 // ============================================================================
-// 1. WAGURI KEYPOOL MULTI-PROVIDER FREE LLM ROTATION + GEMINI SDK
+// 1. WAGURI KEYPOOL MULTI-PROVIDER FREE LLM ROTATION + GEMINI SDK + TTS ORCHESTRATOR
 // ============================================================================
-interface KeyEntry {
-  key: string;
-  cooldownUntil: number;
-  usageCount: number;
-}
-
-class KeyPool {
-  private keys: KeyEntry[] = [];
-  private currentIndex = 0;
+class LlmKeyPool {
+  private pool: ApiKeyPool;
   public baseUrl: string;
   public model: string;
 
   constructor() {
-    const rawKeys = (process.env.LLM_API_KEYS || '')
-      .split(',')
-      .map((k) => k.trim())
-      .filter((k) => k && !k.startsWith('sk-or-v1-key'));
-    this.keys = rawKeys.map((key) => ({ key, cooldownUntil: 0, usageCount: 0 }));
+    const keys = loadApiKeysFromEnv(process.env, {
+      listVars: ['LLM_API_KEYS', 'OPENROUTER_API_KEYS'],
+      numberedPrefixes: ['OPENROUTER_API_KEY_', 'LLM_API_KEY_'],
+      singleVars: ['OPENROUTER_API_KEY', 'LLM_API_KEY'],
+    });
+    this.pool = new ApiKeyPool(keys);
     this.baseUrl = process.env.LLM_BASE_URL || 'https://openrouter.ai/api/v1';
-    this.model = process.env.LLM_MODEL || 'meta-llama/llama-3.3-70b-instruct:free';
+    this.model =
+      process.env.LLM_MODEL ||
+      process.env.LLM_MODELS_OPENROUTER?.split(',')[0]?.trim() ||
+      'meta-llama/llama-3.3-70b-instruct:free';
   }
 
-  public getNextKey(): string | null {
-    const now = Date.now();
-    for (let i = 0; i < this.keys.length; i++) {
-      const idx = (this.currentIndex + i) % this.keys.length;
-      const entry = this.keys[idx];
-      if (entry.cooldownUntil <= now) {
-        this.currentIndex = (idx + 1) % this.keys.length;
-        entry.usageCount++;
-        return entry.key;
-      }
-    }
-    return null;
+  public getNextKey(exclude?: Set<string>): string | null {
+    return this.pool.getNextKey(exclude);
   }
 
   public markRateLimited(key: string, cooldownMs = 60_000) {
-    const found = this.keys.find((k) => k.key === key);
-    if (found) {
-      found.cooldownUntil = Date.now() + cooldownMs;
-    }
+    this.pool.markCooldown(key, { status: cooldownMs > 60_000 ? 403 : 429 });
   }
 
   public getStatus() {
+    const status = this.pool.getStatus();
     return {
-      configuredKeys: this.keys.length,
-      activeKeys: this.keys.filter((k) => k.cooldownUntil <= Date.now()).length,
+      configuredKeys: status.totalKeys,
+      activeKeys: status.availableKeys,
       baseUrl: this.baseUrl,
       model: this.model,
     };
   }
 }
 
-const keyPool = new KeyPool();
+const keyPool = new LlmKeyPool();
+const geminiKeyPool = new ApiKeyPool(
+  loadApiKeysFromEnv(process.env, {
+    listVars: ['GEMINI_API_KEYS', 'GOOGLE_API_KEYS'],
+    numberedPrefixes: ['GEMINI_API_KEY_', 'GOOGLE_API_KEY_'],
+    singleVars: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+  })
+);
+const ttsOrchestrator = createTtsOrchestrator();
+const ttsFillerCache = createFillerCache(ttsOrchestrator);
 
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+  const apiKey = geminiKeyPool.getNextKey();
+  if (!apiKey) {
     return null;
   }
   return new GoogleGenAI({
@@ -161,6 +170,21 @@ const memoryStore: {
 // ============================================================================
 // 3. ADAPTIVE INTERVIEW EVALUATION HELPER (KeyPool -> Gemini -> Deterministic)
 // ============================================================================
+function pickFallbackQuestion(
+  mode: InterviewMode,
+  subTopic: string,
+  askedQuestions: string[]
+): string {
+  const unaskedPool = memoryStore.questionBank.filter(
+    (q) => q.mode === mode && !askedQuestions.includes(q.questionText)
+  );
+  return (
+    unaskedPool.find((q) => q.topic.toLowerCase().includes(subTopic.toLowerCase()))?.questionText ||
+    unaskedPool[0]?.questionText ||
+    `Building on what you just shared about ${subTopic}, what edge cases or scalability bottlenecks would arise if load increased by 10x, and how would you mitigate them?`
+  );
+}
+
 async function evaluateTurnWithAI(params: {
   mode: InterviewMode;
   subTopic: string;
@@ -182,14 +206,7 @@ async function evaluateTurnWithAI(params: {
     weakTopics,
   } = params;
 
-  // Pick a non-repeated fallback next question from the bank
-  const unaskedPool = memoryStore.questionBank.filter(
-    (q) => q.mode === mode && !askedQuestions.includes(q.questionText)
-  );
-  const fallbackNextQuestion =
-    unaskedPool.find((q) => q.topic.toLowerCase().includes(subTopic.toLowerCase()))?.questionText ||
-    unaskedPool[0]?.questionText ||
-    `Building on what you just shared about ${subTopic}, what edge cases or scalability bottlenecks would arise if load increased by 10x, and how would you mitigate them?`;
+  const fallbackNextQuestion = pickFallbackQuestion(mode, subTopic, askedQuestions);
 
   const systemPrompt = `${persona.systemPrompt}
 Interview Mode: ${mode} (${subTopic})
@@ -197,11 +214,16 @@ Current Difficulty: ${difficulty}
 Candidate Weak Topics from Past Memory: ${weakTopics.join(', ') || 'None recorded yet'}
 Already Asked Questions (DO NOT REPEAT THESE): ${JSON.stringify(askedQuestions)}
 
+Language & Script Rules for Spoken Speech:
+- Whenever you speak Hindi words or sentences (for example if the candidate speaks Hindi, asks in Hindi, or a bilingual Hindi+English turn fits naturally), ALWAYS write Hindi in Devanagari script (e.g. "बहुत बढ़िया! अब बताइए..."), NEVER Romanized Hindi/Hinglish. Technical terms (e.g. API, React, HashMap, O(n)) may stay in English letters.
+- Break your spoken response into sentence objects in spoken_sentences and tag each sentence accurately with lang ("hi" for Hindi/Devanagari sentences, "en" for English sentences) plus an optional short speaking tone instruction (e.g. "warm, encouraging" or "calm, analytical").
+
 Evaluate the candidate's answer to the current question: "${currentQuestion}"
 Respond strictly in JSON with these exact keys:
 - spoken_reply: A natural 1-2 sentence reaction to their specific answer followed directly by ONE contextual follow-up or next question.
+- spoken_sentences: Array of { text: string, lang: "en" | "hi", instructions?: string } covering the exact sentences of spoken_reply in order.
 - follow_up_question: The exact follow-up or next question asked at the end of spoken_reply.
-- mood_tag: One of ["neutral", "happy", "serious", "encouraging", "thinking"]
+- mood_tag: One of ["neutral", "happy", "serious", "encouraging", "thinking", "concerned", "surprised"]
 - gesture_tag: One of ["nod", "head_tilt", "bow", "explain", "none"]
 - score_for_answer: Integer 0-100 evaluating overall quality, structure, and relevance.
 - technical_score: Integer 0-100 evaluating technical/domain depth and accuracy.
@@ -210,9 +232,13 @@ Respond strictly in JSON with these exact keys:
 - strengths: Array of 1-3 short strings noting what the candidate did well.
 - improvements: Array of 1-2 concrete suggestions for a stronger answer.`;
 
-  // 1) Try KeyPool OpenAI-compatible provider if configured
-  const poolKey = keyPool.getNextKey();
-  if (poolKey) {
+  // 1) Try KeyPool OpenAI-compatible provider with key rotation if configured
+  const triedLlmKeys = new Set<string>();
+  const maxPoolAttempts = Math.min(3, Math.max(1, keyPool.getStatus().configuredKeys));
+  for (let attempt = 0; attempt < maxPoolAttempts; attempt++) {
+    const poolKey = keyPool.getNextKey(triedLlmKeys);
+    if (!poolKey) break;
+    triedLlmKeys.add(poolKey);
     try {
       const resp = await fetch(`${keyPool.baseUrl.replace(/\/$/, '')}/chat/completions`, {
         method: 'POST',
@@ -231,10 +257,13 @@ Respond strictly in JSON with these exact keys:
             },
           ],
         }),
+        signal: AbortSignal.timeout(20000),
       });
-      if (resp.status === 429) {
-        keyPool.markRateLimited(poolKey);
-      } else if (resp.ok) {
+      if (resp.status === 429 || resp.status >= 500 || resp.status === 401 || resp.status === 402 || resp.status === 403) {
+        keyPool.markRateLimited(poolKey, resp.status === 429 ? 60_000 : 120_000);
+        continue;
+      }
+      if (resp.ok) {
         const data = (await resp.json()) as any;
         const rawText = data?.choices?.[0]?.message?.content;
         if (rawText) {
@@ -243,7 +272,8 @@ Respond strictly in JSON with these exact keys:
         }
       }
     } catch (err) {
-      console.warn('KeyPool provider fallback triggered:', err);
+      keyPool.markRateLimited(poolKey, 20_000);
+      console.warn('KeyPool provider attempt failed, rotating:', err);
     }
   }
 
@@ -261,6 +291,18 @@ Respond strictly in JSON with these exact keys:
             type: Type.OBJECT,
             properties: {
               spoken_reply: { type: Type.STRING },
+              spoken_sentences: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    text: { type: Type.STRING },
+                    lang: { type: Type.STRING },
+                    instructions: { type: Type.STRING },
+                  },
+                  required: ['text', 'lang'],
+                },
+              },
               follow_up_question: { type: Type.STRING },
               mood_tag: { type: Type.STRING },
               gesture_tag: { type: Type.STRING },
@@ -273,6 +315,7 @@ Respond strictly in JSON with these exact keys:
             },
             required: [
               'spoken_reply',
+              'spoken_sentences',
               'follow_up_question',
               'mood_tag',
               'gesture_tag',
@@ -307,6 +350,20 @@ Respond strictly in JSON with these exact keys:
   });
 }
 
+function moodToTtsInstructions(mood: MoodTag): string {
+  switch (mood) {
+    case 'happy':
+    case 'encouraging':
+      return 'warm, encouraging, conversational interviewer tone';
+    case 'serious':
+      return 'calm, measured, serious technical interviewer tone';
+    case 'thinking':
+      return 'thoughtful, curious, deliberate questioning tone';
+    default:
+      return 'clear, steady, professional interviewer tone';
+  }
+}
+
 function normalizeTurnOutput(
   parsed: any,
   currentDifficulty: DifficultyLevel,
@@ -315,7 +372,15 @@ function normalizeTurnOutput(
 ) {
   const score = Math.max(20, Math.min(98, Number(parsed.score_for_answer) || 76));
   const techScore = Math.max(20, Math.min(98, Number(parsed.technical_score) || score));
-  const validMoods: MoodTag[] = ['neutral', 'happy', 'serious', 'encouraging', 'thinking'];
+  const validMoods: MoodTag[] = [
+    'neutral',
+    'happy',
+    'serious',
+    'encouraging',
+    'thinking',
+    'concerned',
+    'surprised',
+  ];
   const validGestures: GestureTag[] = ['nod', 'head_tilt', 'bow', 'explain', 'none'];
   const mood_tag: MoodTag = validMoods.includes(parsed.mood_tag)
     ? parsed.mood_tag
@@ -332,13 +397,29 @@ function normalizeTurnOutput(
     typeof parsed.follow_up_question === 'string' && parsed.follow_up_question.trim().length > 10
       ? parsed.follow_up_question.trim()
       : fallbackNextQuestion;
-  const spoken_reply =
+  const defaultInstructions = moodToTtsInstructions(mood_tag);
+  const preliminaryReply =
     typeof parsed.spoken_reply === 'string' && parsed.spoken_reply.trim().length > 10
       ? parsed.spoken_reply.trim()
+      : Array.isArray(parsed.spoken_sentences) && parsed.spoken_sentences.length > 0
+      ? parsed.spoken_sentences
+          .map((s: any) => (typeof s?.text === 'string' ? s.text.trim() : ''))
+          .filter(Boolean)
+          .join(' ')
       : `Thank you for walking through that approach. ${followUp}`;
+  const spoken_sentences = normalizeTaggedSentences(
+    preliminaryReply,
+    Array.isArray(parsed.spoken_sentences) ? parsed.spoken_sentences : undefined,
+    defaultInstructions
+  );
+  const spoken_reply =
+    spoken_sentences.length > 0
+      ? spoken_sentences.map((s) => s.text).join(' ')
+      : preliminaryReply;
 
   return {
     spoken_reply,
+    spoken_sentences,
     follow_up_question: followUp,
     mood_tag,
     gesture_tag,
@@ -423,9 +504,15 @@ function deterministicTurnEvaluation(params: {
       : `I see where you are heading, but let's dig deeper into the concrete mechanisms.`;
 
   const spoken_reply = `${feedbackPrefix} ${fallbackNextQuestion}`;
+  const spoken_sentences = normalizeTaggedSentences(
+    spoken_reply,
+    undefined,
+    moodToTtsInstructions(mood_tag)
+  );
 
   return {
     spoken_reply,
+    spoken_sentences,
     follow_up_question: fallbackNextQuestion,
     mood_tag,
     gesture_tag,
@@ -457,8 +544,17 @@ async function startServer() {
   app.use(corsMiddleware);
   app.use(express.json({ limit: '15mb' }));
 
-  // --- Static 3D assets: interviewer.vrm (repo root) + optional ./models dir (room GLBs) ---
+  // --- Static 3D assets: interviewer.vrm (repo root) + optional ./models dir (room GLBs & Spline) ---
+  app.use('/models', express.static(path.join(__dirname, 'public', 'models'), { maxAge: '1d' }));
   app.use('/models', express.static(path.join(__dirname, 'models'), { maxAge: '1d' }));
+  app.get('/models/ultragrid-room.splinecode', (_req, res) => {
+    const p = path.join(__dirname, 'models', 'ultragrid-room.splinecode');
+    if (fs.existsSync(p)) {
+      res.sendFile(p);
+    } else {
+      res.sendFile(path.join(__dirname, 'public', 'models', 'ultragrid-room.splinecode'));
+    }
+  });
   app.get('/models/interviewer.vrm', (_req, res) => {
     res.sendFile(path.join(__dirname, 'interviewer.vrm'));
   });
@@ -468,17 +564,17 @@ async function startServer() {
 
   // --- Health & Architecture Status (KeyPool + Supabase + Sandbox) ---
   app.get('/api/status', (_req, res) => {
+    const ttsStatus = ttsOrchestrator.getStatus();
     res.json({
       ok: true,
       keyPool: keyPool.getStatus(),
-      geminiConfigured: Boolean(
-        process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'
-      ),
+      geminiConfigured: geminiKeyPool.hasKeys(),
       supabaseConfigured: Boolean(supabase),
       sandboxProvider: process.env.CODE_SANDBOX_PROVIDER || 'piston',
       sandboxFallbacks: ['piston', 'judge0', 'offline-heuristic'],
-      ttsEngines: ['msedge-tts (primary, keyless)', 'azure-tts', 'gemini-tts', 'browser-speech'],
-      azureTtsConfigured: Boolean(process.env.AZURE_SPEECH_KEY),
+      tts: ttsStatus,
+      ttsEngines: ttsStatus.providers.map((p) => p.id),
+      ttsVoicePresetsCount: getPublicVoicePresets().length,
     });
   });
 
@@ -717,170 +813,229 @@ For C, when the first argument is an array type, the C signature must be (const 
     }
   });
 
-  // --- TTS Endpoint (Edge TTS primary → Azure → Gemini → browser fallback) ---
-  // Returns sentence-level chunks so the frontend can stream playback with
-  // continuous Web Audio lip-sync instead of waiting for the full clip.
-  const SENTENCE_SPLIT = /(?<=[.!?])\s+(?=[A-Z"'(])|(?<=[.!?])\s*$/;
+  // --- Streaming Adaptive Interview Engine Turn (SSE token stream -> low-latency TTS) ---
+  app.post('/api/interview/turn/stream', async (req, res) => {
+    const {
+      mode = 'Technical',
+      subTopic = 'DBMS',
+      difficulty = 'Medium',
+      personaId = 'persona-waguri-hr',
+      currentQuestion = '',
+      candidateAnswer = '',
+      askedQuestions = [],
+      weakTopics = [],
+    } = req.body || {};
 
-  function splitIntoSentences(text: string): string[] {
-    const cleaned = text.replace(/\s+/g, ' ').trim();
-    if (!cleaned) return [];
-    const parts = cleaned
-      .split(/(?<=[.!?])\s+/)
-      .flatMap((s) => (s.length > 220 ? s.split(/(?<=,)\s+/) : [s]))
-      .map((s) => s.trim())
-      .filter(Boolean);
-    return parts.length > 0 ? parts : [cleaned];
-  }
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
 
-  async function edgeTtsSynthesize(
-    text: string,
-    voice: string
-  ): Promise<string | null> {
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    const sendSseEvent = (event: string, data: unknown) => {
+      if (res.writableEnded || abortController.signal.aborted) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
     try {
-      const tts = new MsEdgeTTS();
-      await tts.setMetadata(voice || 'en-US-AriaNeural', OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-      const audioStream = tts.toStream(text);
-      const chunks: Buffer[] = [];
-      await new Promise<void>((resolve, reject) => {
-        audioStream.on('data', (c: Buffer) => chunks.push(c));
-        audioStream.on('end', () => resolve());
-        audioStream.on('error', reject);
-      });
-      const buf = Buffer.concat(chunks);
-      if (buf.length < 512) return null; // suspiciously small — treat as failure
-      return buf.toString('base64');
-    } catch (err) {
-      console.warn('Edge TTS failed:', err instanceof Error ? err.message : err);
-      return null;
-    }
-  }
+      const persona =
+        memoryStore.personas.find((p) => p.id === personaId) || memoryStore.personas[0];
+      const fallbackNextQuestion = pickFallbackQuestion(mode, subTopic, askedQuestions);
 
-  async function azureTtsSynthesize(
-    text: string,
-    voice: string
-  ): Promise<string | null> {
-    const key = process.env.AZURE_SPEECH_KEY;
-    const region = process.env.AZURE_SPEECH_REGION || 'eastus';
-    if (!key) return null;
-    try {
-      const ssml = `<speak version="1.0" xml:lang="en-US"><voice name="${voice || 'en-US-AriaNeural'}">${text
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')}</voice></speak>`;
-      const resp = await fetch(`https://${region}.tts.speech.microsoft.com/cognitiveservices/v1`, {
-        method: 'POST',
-        headers: {
-          'Ocp-Apim-Subscription-Key': key,
-          'Content-Type': 'application/ssml+xml',
-          'X-Microsoft-OutputFormat': 'audio-24khz-48kbitrate-mono-mp3',
+      const result = await streamInterviewTurn({
+        mode,
+        subTopic,
+        difficulty,
+        persona,
+        currentQuestion,
+        candidateAnswer,
+        askedQuestions,
+        weakTopics,
+        fallbackNextQuestion,
+        keyPool,
+        getGeminiClient,
+        normalizeTurnOutput,
+        deterministicTurnEvaluation,
+        signal: abortController.signal,
+        onToken: (delta) => {
+          sendSseEvent('token', { delta });
         },
-        body: ssml,
-        signal: AbortSignal.timeout(15000),
       });
-      if (!resp.ok) return null;
-      const buf = Buffer.from(await resp.arrayBuffer());
-      return buf.length > 512 ? buf.toString('base64') : null;
-    } catch {
-      return null;
+
+      sendSseEvent('meta', result);
+      sendSseEvent('done', { ok: true });
+      if (!res.writableEnded) res.end();
+    } catch (error: any) {
+      if (!abortController.signal.aborted) {
+        console.error('Error in /api/interview/turn/stream:', error);
+        sendSseEvent('error', { error: error?.message || 'Streaming turn failed' });
+        if (!res.writableEnded) res.end();
+      }
     }
-  }
+  });
+
+  // --- TTS Voices & Bilingual Multi-Provider Endpoint (OpenRouter -> Fish Audio -> Google Cloud -> Edge) ---
+  app.get('/api/tts/voices', (_req, res) => {
+    const status = ttsOrchestrator.getStatus();
+    res.json({
+      defaultPresetId: DEFAULT_VOICE_PRESET_ID,
+      providerOrder: status.providerOrder,
+      providers: status.providers,
+      presets: getPublicVoicePresets(),
+    });
+  });
+
+  // Fast raw-audio binary chunk endpoint used by the low-latency streaming TTS pipeline
+  app.post('/api/tts/chunk', async (req, res) => {
+    const { text, lang, voicePresetId, voice, instructions } = req.body || {};
+    if (!text || typeof text !== 'string' || !text.trim()) {
+      return res.status(400).json({ error: 'Missing text chunk for TTS' });
+    }
+
+    const sanitized = extractTagsAndSanitizeForTts(text);
+    if (!sanitized.cleanText) {
+      return res.status(204).end();
+    }
+
+    const resolvedLang: TtsLang =
+      lang === 'hi' || lang === 'en' ? lang : detectChunkLanguage(sanitized.cleanText);
+    const presetOrVoice =
+      (typeof voicePresetId === 'string' && voicePresetId.trim()) ||
+      (typeof voice === 'string' && voice.trim()) ||
+      undefined;
+    const toneInstructions =
+      typeof instructions === 'string' && instructions.trim()
+        ? instructions.trim()
+        : undefined;
+
+    const result = await ttsOrchestrator.synthesize(
+      sanitized.cleanText,
+      resolvedLang,
+      presetOrVoice,
+      toneInstructions
+    );
+
+    if (!result || result.audio.length < 256) {
+      res.setHeader('X-TTS-Provider', 'browser-speech-fallback');
+      return res.status(204).end();
+    }
+
+    res.setHeader('Content-Type', result.mimeType);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-TTS-Provider', result.provider);
+    res.setHeader('X-TTS-Voice', result.voiceUsed);
+    res.setHeader('X-TTS-Lang', resolvedLang);
+    return res.status(200).send(result.audio);
+  });
+
+  // RAM-cached rare thinking filler audio ("Hmm, okay.", "अच्छा।", etc.)
+  app.get('/api/tts/filler', async (req, res) => {
+    const fillerId =
+      typeof req.query.fillerId === 'string' && req.query.fillerId.trim()
+        ? req.query.fillerId.trim()
+        : 'en-hmm';
+    const presetId =
+      typeof req.query.presetId === 'string' && req.query.presetId.trim()
+        ? req.query.presetId.trim()
+        : DEFAULT_VOICE_PRESET_ID;
+
+    const cached = await ttsFillerCache.getFiller(fillerId, presetId);
+    if (!cached) {
+      return res.status(204).end();
+    }
+
+    res.setHeader('Content-Type', cached.mimeType);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('X-TTS-Provider', cached.provider);
+    res.setHeader('X-TTS-Voice', cached.voiceUsed);
+    return res.status(200).send(cached.buffer);
+  });
 
   app.post('/api/tts', async (req, res) => {
-    const { text, voiceName = 'Kore', edgeVoice } = req.body || {};
-    if (!text || typeof text !== 'string') {
-      return res.status(400).json({ error: 'Missing text for TTS' });
+    const {
+      text,
+      sentences: rawSentences,
+      lang,
+      voicePresetId,
+      voice,
+      edgeVoice,
+      instructions,
+    } = req.body || {};
+
+    const hasText = typeof text === 'string' && text.trim().length > 0;
+    const hasSentences = Array.isArray(rawSentences) && rawSentences.length > 0;
+    if (!hasText && !hasSentences) {
+      return res.status(400).json({ error: 'Missing text or sentences for TTS' });
     }
 
-    const sentences = splitIntoSentences(text);
+    const defaultInstructions =
+      typeof instructions === 'string' && instructions.trim()
+        ? instructions.trim()
+        : undefined;
 
-    // 1) Edge TTS (free, keyless) — primary engine, sentence-level chunks
-    // Synthesized in parallel for low first-audio latency.
-    const edgeVoiceToUse =
-      edgeVoice ||
-      process.env.EDGE_TTS_VOICE_DEFAULT ||
-      'en-US-AriaNeural';
-    const sentenceChunks = await Promise.all(
-      sentences.map(async (sentence) => {
-        const audio = await edgeTtsSynthesize(sentence, edgeVoiceToUse);
-        return { text: sentence, audioBase64: audio };
-      })
+    let taggedSentences: TaggedSentence[] = normalizeTaggedSentences(
+      hasText ? text : '',
+      hasSentences ? rawSentences : undefined,
+      defaultInstructions
     );
-    const edgeFailures = sentenceChunks.filter((s) => !s.audioBase64).length;
 
-    if (edgeFailures === 0 && sentenceChunks.length > 0) {
+    if (lang === 'hi' || lang === 'en') {
+      const explicitLang: TtsLang = lang;
+      taggedSentences = taggedSentences.map((s) => ({
+        ...s,
+        lang: explicitLang,
+      }));
+    }
+
+    if (taggedSentences.length === 0) {
+      return res.status(400).json({ error: 'No synthesizable sentences provided' });
+    }
+
+    const presetToUse =
+      typeof voicePresetId === 'string' && voicePresetId.trim()
+        ? voicePresetId.trim()
+        : undefined;
+    const explicitVoice =
+      typeof voice === 'string' && voice.trim()
+        ? voice.trim()
+        : !presetToUse && typeof edgeVoice === 'string' && edgeVoice.trim()
+        ? edgeVoice.trim()
+        : undefined;
+
+    const synthesized = await ttsOrchestrator.synthesizeSentences(
+      taggedSentences,
+      presetToUse,
+      explicitVoice
+    );
+
+    const anyAudioSucceeded = synthesized.sentences.some((s) => Boolean(s.audioBase64));
+    if (anyAudioSucceeded) {
       return res.json({
-        provider: 'msedge-tts',
+        provider: synthesized.primaryProvider,
         mimeType: 'audio/mp3',
-        sentences: sentenceChunks,
+        sentences: synthesized.sentences,
       });
     }
 
-    // Edge unreachable — drop null chunks; if at least one sentence synthesized use hybrid,
-    // otherwise continue down the fallback chain.
-    const partial = sentenceChunks.filter((s) => s.audioBase64);
-    if (partial.length > 0) {
-      return res.json({
-        provider: 'msedge-tts (partial)',
-        mimeType: 'audio/mp3',
-        sentences: sentenceChunks,
-      });
-    }
-
-    // 2) Azure TTS fallback (if configured)
-    if (process.env.AZURE_SPEECH_KEY) {
-      try {
-        const fullAudio = await azureTtsSynthesize(text, edgeVoiceToUse);
-        if (fullAudio) {
-          return res.json({
-            provider: 'azure-tts',
-            mimeType: 'audio/mp3',
-            sentences: [{ text, audioBase64: fullAudio }],
-          });
-        }
-      } catch {
-        /* continue to Gemini */
-      }
-    }
-
-    // 3) Gemini TTS fallback
-    const ai = getGeminiClient();
-    if (ai) {
-      try {
-        const response = await ai.models.generateContent({
-          model: 'gemini-2.5-flash-preview-tts',
-          contents: [{ role: 'user', parts: [{ text: text.slice(0, 600) }] }],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: {
-                  voiceName: ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'].includes(voiceName)
-                    ? voiceName
-                    : 'Kore',
-                },
-              },
-            },
-          },
-        });
-
-        const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-        if (base64Audio) {
-          return res.json({
-            provider: 'gemini-tts',
-            mimeType: 'audio/wav',
-            sentences: [{ text, audioBase64: base64Audio }],
-          });
-        }
-      } catch (err) {
-        console.warn('Gemini TTS fallback failed:', err);
-      }
-    }
-
-    // 4) Final fallback signal so the frontend uses Web Speech API + procedural lip-sync
+    // Final fallback signal so the frontend uses Web Speech API + procedural lip-sync
     res.json({
       provider: 'browser-speech-fallback',
       mimeType: null,
-      sentences: [{ text, audioBase64: null }],
+      sentences: taggedSentences.map((s) => ({
+        text: s.text,
+        lang: s.lang,
+        audioBase64: null,
+        mimeType: null,
+        provider: null,
+        voice: null,
+      })),
     });
   });
 

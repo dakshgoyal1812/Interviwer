@@ -15,6 +15,7 @@ import {
   Mic,
   MicOff,
   Volume2,
+  VolumeX,
   Play,
   Square,
   Code2,
@@ -43,7 +44,20 @@ import {
   analyzeVoiceTranscript,
   calculatePerformanceScore,
   ObservablePresentationResult,
+  SpokenSentenceTag,
 } from './utils/interviewRules';
+import {
+  StreamingTextChunker,
+  SpeechChunk,
+  detectChunkLanguage,
+  extractTagsAndSanitizeForTts,
+} from './utils/speechChunker';
+import {
+  StreamingTtsPlayer,
+  StreamingTtsTelemetry,
+  consumeSseTurnStream,
+} from './utils/streamingTtsPlayer';
+import { audioLipSyncBridge } from './utils/audioLipSyncBridge';
 import {
   INTERVIEWER_PERSONAS,
   SEED_QUESTION_BANK,
@@ -56,6 +70,7 @@ import {
   SupportedCodeLanguage,
 } from './data/seedData';
 import { Interviewer3DScene } from './components/Interviewer3DScene';
+import { UltraGridStudio3DScene } from './components/UltraGridStudio3DScene';
 import { WebcamPresentationPanel } from './components/WebcamPresentationPanel';
 import { CodingEnvironmentView } from './components/CodingEnvironmentView';
 import { ReportAndHistoryView } from './components/ReportAndHistoryView';
@@ -210,15 +225,25 @@ function InterviewWorkspace() {
   );
   const [cameraPreset, setCameraPreset] = useState<'desk' | 'closeup' | 'wide'>('desk');
   const [zenHudCollapsed, setZenHudCollapsed] = useState(false);
+  const [active3dRoomMode, setActive3dRoomMode] = useState<'ultragrid' | 'vrm-studio'>('ultragrid');
+  const [showVrmPip, setShowVrmPip] = useState<boolean>(true);
 
   // Configurable Performance Meter Weights (Default 40 / 25 / 20 / 15)
   const [weights, setWeights] = useState<PerformanceWeights>(DEFAULT_WEIGHTS);
 
   // Live Interview Session State
   const [sessionActive, setSessionActive] = useState<boolean>(true);
-  const [interviewerState, setInterviewerState] = useState<InterviewerState>('Speaking');
+  const [interviewerState, setInterviewerState] = useState<InterviewerState>('Idle');
   const [moodTag, setMoodTag] = useState<MoodTag>('encouraging');
-  const [gestureTag, setGestureTag] = useState<GestureTag>('nod');
+  const [gestureTag, setGestureTag] = useState<GestureTag>('none');
+  const [gestureEventSeq, setGestureEventSeq] = useState<number>(0);
+
+  const triggerInterviewerGesture = useCallback((gesture: GestureTag) => {
+    setGestureTag(gesture);
+    if (gesture !== 'none') {
+      setGestureEventSeq((seq) => seq + 1);
+    }
+  }, []);
   const [currentQuestion, setCurrentQuestion] = useState<string>(
     SEED_QUESTION_BANK.find((q) => q.mode === 'Technical' && q.topic === 'DBMS')?.questionText ||
       SEED_QUESTION_BANK[0].questionText
@@ -238,12 +263,126 @@ function InterviewWorkspace() {
   // Live STT & Web Audio Lip-Sync State
   const [micListening, setMicListening] = useState<boolean>(false);
   const [lipSyncVolume, setLipSyncVolume] = useState<number>(0);
+  const [lipSyncFreqData, setLipSyncFreqData] = useState<Uint8Array | undefined>(undefined);
   const speechRecRef = useRef<any>(null);
+  const lastUiLipSyncUpdateRef = useRef<number>(0);
 
-  // Shared audio graph for streamed TTS playback (one context per page lifetime)
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
-  const speakSessionRef = useRef<number>(0);
+  // Gapless streaming Web Audio TTS player + barge-in controller
+  const streamingPlayerRef = useRef<StreamingTtsPlayer | null>(null);
+  const browserFallbackSpeak = useCallback((chunk: SpeechChunk): Promise<void> => {
+    return new Promise((resolve) => {
+      if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+        resolve();
+        return;
+      }
+      try {
+        const synth = window.speechSynthesis;
+        const utter = new SpeechSynthesisUtterance(chunk.text);
+        const targetLang = chunk.lang === 'hi' ? 'hi-IN' : 'en-IN';
+        utter.lang = targetLang;
+        const voices = synth.getVoices();
+        const matched =
+          voices.find((v) => v.lang.toLowerCase() === targetLang.toLowerCase()) ||
+          voices.find((v) => v.lang.toLowerCase().startsWith(chunk.lang));
+        if (matched) utter.voice = matched;
+        utter.rate = 1.02;
+        let timer = 0;
+        let syllableIndex = 0;
+        utter.onstart = () => {
+          const t0 = Date.now();
+          const mockFreq = new Uint8Array(64);
+          timer = window.setInterval(() => {
+            const elapsed = Date.now() - t0;
+            // Human speech cadence: 3.5 to 5.0 syllables per sec (~220ms cycle)
+            const syllablePhase = (elapsed % 220) / 220;
+            // Realistic vowel envelope: quick attack, peak vowel resonance, closure
+            const envelope = Math.sin(syllablePhase * Math.PI);
+            // Dynamic inter-word micro-pauses
+            const wordPause = Math.sin(elapsed * 0.0035) > 0.72 ? 0.12 : 1.0;
+            const vol = Math.max(0, Math.min(0.88, envelope * wordPause * 0.76 + (Math.random() * 0.06)));
+
+            syllableIndex = (syllableIndex + 1) % 5;
+            for (let i = 0; i < mockFreq.length; i++) mockFreq[i] = 0;
+            // Formant energy distribution to drive VRM aa, ih, ou, ee, oh morphs
+            const f1 = 4 + (syllableIndex * 3);
+            const f2 = 12 + (syllableIndex * 4);
+            if (f1 < 64) mockFreq[f1] = Math.floor(vol * 240);
+            if (f2 < 64) mockFreq[f2] = Math.floor(vol * 180);
+            mockFreq[2] = Math.floor(vol * 210);
+
+            audioLipSyncBridge.setFrame(vol, mockFreq, true);
+            const now = Date.now();
+            if (now - lastUiLipSyncUpdateRef.current >= 80) {
+              lastUiLipSyncUpdateRef.current = now;
+              setLipSyncVolume(vol);
+            }
+          }, 35);
+        };
+        const finish = () => {
+          if (timer) clearInterval(timer);
+          audioLipSyncBridge.reset();
+          setLipSyncVolume(0);
+          resolve();
+        };
+        utter.onend = finish;
+        utter.onerror = finish;
+        synth.speak(utter);
+      } catch {
+        resolve();
+      }
+    });
+  }, []);
+
+  const getStreamingPlayer = useCallback((): StreamingTtsPlayer => {
+    if (!streamingPlayerRef.current) {
+      streamingPlayerRef.current = new StreamingTtsPlayer({
+        prefetchAhead: 2,
+        naturalPauseMs: 120,
+        commaPauseMs: 90,
+        bargeInFadeOutMs: 100,
+        fillerDelayMs: 420,
+        fillerCooldownMs: 28_000,
+        fillerProbability: 0.3,
+        fetchImpl: (input, init) =>
+          typeof input === 'string' ? apiFetch(input, init) : fetch(input, init),
+        onLipSyncVolume: (vol) => {
+          const now = Date.now();
+          if (vol === 0 || now - lastUiLipSyncUpdateRef.current >= 80) {
+            lastUiLipSyncUpdateRef.current = now;
+            setLipSyncVolume(vol);
+          }
+        },
+        onLipSyncFreqData: (freqData, vol) => {
+          const now = Date.now();
+          if (vol === 0 || now - lastUiLipSyncUpdateRef.current >= 80) {
+            lastUiLipSyncUpdateRef.current = now;
+            setLipSyncVolume(vol);
+            setLipSyncFreqData(freqData);
+          }
+        },
+        onSpeakingStateChange: (speaking) => {
+          setInterviewerState(speaking ? 'Speaking' : 'Listening');
+          const provider = streamingPlayerRef.current?.getTelemetry().lastProvider;
+          if (provider) setTtsLastProviderUsed(provider);
+        },
+        onBrowserFallbackChunk: (chunk) => browserFallbackSpeak(chunk),
+      });
+    }
+    return streamingPlayerRef.current;
+  }, [browserFallbackSpeak]);
+
+  const triggerBargeIn = useCallback(() => {
+    audioLipSyncBridge.reset();
+    const player = streamingPlayerRef.current;
+    if (player) {
+      player.bargeIn();
+    } else if ('speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    setLipSyncVolume(0);
+    setIsSubmittingTurn(false);
+    setInterviewerState('Listening');
+  }, []);
 
   // Webcam Consent & Observable Presentation Metrics
   const [consentGranted, setConsentGranted] = useState<boolean>(true);
@@ -274,6 +413,84 @@ function InterviewWorkspace() {
   // Backend Status Telemetry (for Settings page only)
   const [backendStatus, setBackendStatus] = useState<any>(null);
 
+  // Voice Picker (Bilingual EN + HI TTS presets; backend keys never leave server)
+  interface TtsVoicePresetOption {
+    id: string;
+    label: string;
+    gender: 'male' | 'female';
+    description: string;
+    previewVoices: { en: string; hi: string };
+  }
+  const [ttsVoicePresets, setTtsVoicePresets] = useState<TtsVoicePresetOption[]>([
+    {
+      id: 'arjun-in-male',
+      label: 'Arjun — Male (Indian English + Hindi)',
+      gender: 'male',
+      description: 'Calm, articulate Indian male interviewer voice',
+      previewVoices: {
+        en: 'en-IN-Neural2-B / en-IN-PrabhatNeural',
+        hi: 'hi-IN-Neural2-B / hi-IN-MadhurNeural',
+      },
+    },
+  ]);
+  const [selectedTtsVoicePreset, setSelectedTtsVoicePreset] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('interviewx_tts_voice_preset') || 'arjun-in-male';
+    } catch {
+      return 'arjun-in-male';
+    }
+  });
+  const [ttsProviderOrder, setTtsProviderOrder] = useState<string[]>([
+    'openrouter',
+    'fishaudio',
+    'google',
+    'edge',
+  ]);
+  const [ttsLastProviderUsed, setTtsLastProviderUsed] = useState<string | null>(null);
+  const [enableRareFillers, setEnableRareFillers] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('interviewx_tts_rare_fillers');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('interviewx_tts_rare_fillers', String(enableRareFillers));
+    } catch {
+      /* ignore storage errors */
+    }
+  }, [enableRareFillers]);
+
+  useEffect(() => {
+    (
+      window as unknown as {
+        __STREAMING_TTS_DEBUG__?: {
+          getTelemetry: () => StreamingTtsTelemetry;
+          bargeIn: () => void;
+          isPlayingOrQueued: () => boolean;
+        };
+      }
+    ).__STREAMING_TTS_DEBUG__ = {
+      getTelemetry: () => getStreamingPlayer().getTelemetry(),
+      bargeIn: () => triggerBargeIn(),
+      isPlayingOrQueued: () => getStreamingPlayer().isPlayingOrQueued(),
+    };
+    return () => {
+      streamingPlayerRef.current?.bargeIn();
+    };
+  }, [getStreamingPlayer, triggerBargeIn]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('interviewx_tts_voice_preset', selectedTtsVoicePreset);
+    } catch {
+      /* ignore storage errors */
+    }
+  }, [selectedTtsVoicePreset]);
+
   useEffect(() => {
     apiFetch('/api/personas')
       .then((r) => r.json())
@@ -285,6 +502,18 @@ function InterviewWorkspace() {
     apiFetch('/api/status')
       .then((r) => r.json())
       .then((data) => setBackendStatus(data))
+      .catch(() => {});
+
+    apiFetch('/api/tts/voices')
+      .then((r) => r.json())
+      .then((data) => {
+        if (Array.isArray(data?.presets) && data.presets.length > 0) {
+          setTtsVoicePresets(data.presets);
+        }
+        if (Array.isArray(data?.providerOrder) && data.providerOrder.length > 0) {
+          setTtsProviderOrder(data.providerOrder);
+        }
+      })
       .catch(() => {});
   }, []);
 
@@ -312,175 +541,58 @@ function InterviewWorkspace() {
     weights
   );
 
-  // Speak text: sentence-streamed server TTS (Edge primary) with a queue that
-  // keeps one Web Audio AnalyserNode driving VRM lip-sync across every chunk.
-  // Falls back to browser SpeechSynthesis (boundary-event lip envelope) and
-  // finally a timed procedural envelope — the room always talks somehow.
+  // Speak text: chunked, sanitized, bounded-prefetch gapless Web Audio playback
+  // (also reused by replay/intro/Settings Voice Picker test).
   const speakInterviewerText = useCallback(
-    async (textToSpeak: string, personaToUse: InterviewerPersona) => {
+    async (
+      textToSpeak: string,
+      _personaToUse: InterviewerPersona,
+      ttsOptions?: {
+        sentences?: SpokenSentenceTag[];
+        instructions?: string;
+        voicePresetId?: string;
+      }
+    ) => {
       if (!textToSpeak.trim()) return;
-      const sessionId = ++speakSessionRef.current;
+      const player = getStreamingPlayer();
+      player.beginTurnSession({
+        voicePresetId: ttsOptions?.voicePresetId || selectedTtsVoicePreset,
+        instructions: ttsOptions?.instructions,
+        enableRareFillers: false,
+      });
+      player.markFirstTokenReceived(Date.now());
 
-      // Tear down any in-flight playback
-      try {
-        activeSourceRef.current?.stop();
-      } catch {
-        /* already stopped */
-      }
-      activeSourceRef.current = null;
-      if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-
-      setInterviewerState('Speaking');
-      const finishSpeaking = () => {
-        if (speakSessionRef.current !== sessionId) return;
-        setLipSyncVolume(0);
-        setInterviewerState('Listening');
-      };
-
-      try {
-        const resp = await apiFetch('/api/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text: textToSpeak,
-            voiceName: personaToUse.voiceName,
-            edgeVoice: personaToUse.edgeTtsVoice,
-          }),
-        });
-        if (speakSessionRef.current !== sessionId) return;
-        const data = await resp.json();
-        const sentences: Array<{ text: string; audioBase64: string | null }> =
-          Array.isArray(data.sentences) ? data.sentences : [];
-        const playable = sentences.filter((s) => s.audioBase64);
-
-        if (playable.length > 0) {
-          if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
-            audioCtxRef.current = new (window.AudioContext ||
-              (window as any).webkitAudioContext)();
-          }
-          const audioCtx = audioCtxRef.current;
-          await audioCtx.resume().catch(() => {});
-
-          const analyser = audioCtx.createAnalyser();
-          analyser.fftSize = 256;
-          analyser.connect(audioCtx.destination);
-          const freqData = new Uint8Array(analyser.frequencyBinCount);
-
-          // Decode all sentence buffers up front (parallel decodeAudioData)
-          const buffers = await Promise.all(
-            playable.map(async (s) => {
-              const binary = window.atob(s.audioBase64!);
-              const bytes = new Uint8Array(binary.length);
-              for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-              try {
-                return await audioCtx.decodeAudioData(bytes.buffer.slice(0));
-              } catch {
-                return null;
-              }
-            })
+      if (ttsOptions?.sentences && ttsOptions.sentences.length > 0) {
+        let idx = 0;
+        for (const s of ttsOptions.sentences) {
+          const { cleanText, moodHint, gestureHint } = extractTagsAndSanitizeForTts(s.text);
+          if (!cleanText) continue;
+          player.enqueueChunk(
+            {
+              index: idx++,
+              text: cleanText,
+              lang: s.lang || detectChunkLanguage(cleanText),
+              endedWithComma: false,
+              ...(moodHint ? { moodHint } : {}),
+              ...(gestureHint ? { gestureHint } : {}),
+            },
+            s.instructions || ttsOptions?.instructions
           );
-          if (speakSessionRef.current !== sessionId) return;
-
-          const validBuffers = buffers.filter(Boolean) as AudioBuffer[];
-          if (validBuffers.length === 0) throw new Error('decode failed');
-
-          let rafId = 0;
-          const pumpLipSync = () => {
-            if (speakSessionRef.current !== sessionId) return;
-            analyser.getByteFrequencyData(freqData);
-            let sum = 0;
-            for (let i = 2; i < 36; i++) sum += freqData[i];
-            const avg = sum / 34 / 255;
-            setLipSyncVolume(Math.min(1, avg * 2.2));
-            rafId = requestAnimationFrame(pumpLipSync);
-          };
-
-          // Sequential sentence queue
-          let index = 0;
-          const playNext = () => {
-            if (speakSessionRef.current !== sessionId) return;
-            if (index >= validBuffers.length) {
-              cancelAnimationFrame(rafId);
-              setLipSyncVolume(0);
-              finishSpeaking();
-              return;
-            }
-            const source = audioCtx.createBufferSource();
-            source.buffer = validBuffers[index++];
-            source.connect(analyser);
-            source.onended = playNext;
-            activeSourceRef.current = source;
-            source.start(0);
-          };
-
-          pumpLipSync();
-          playNext();
-          return;
         }
-      } catch {
-        /* fall through to browser synthesis */
-      }
-
-      if (speakSessionRef.current !== sessionId) return;
-
-      // Browser SpeechSynthesis fallback with boundary-event lip-sync envelope
-      if ('speechSynthesis' in window) {
-        try {
-          const synth = window.speechSynthesis;
-          const utter = new SpeechSynthesisUtterance(textToSpeak);
-          utter.rate = 1.02;
-          utter.pitch = 1.0;
-          let envTimer = 0;
-          const startEnvelope = () => {
-            const t0 = Date.now();
-            envTimer = window.setInterval(() => {
-              if (speakSessionRef.current !== sessionId) {
-                clearInterval(envTimer);
-                return;
-              }
-              const elapsed = Date.now() - t0;
-              setLipSyncVolume(
-                Math.max(0.12, Math.min(0.9, 0.45 + 0.4 * Math.abs(Math.sin(elapsed * 0.012))))
-              );
-            }, 70);
-          };
-          utter.onstart = startEnvelope;
-          utter.onboundary = () => {
-            // word boundary — nudge the envelope so mouth articulates per word
-            setLipSyncVolume(0.55 + Math.random() * 0.35);
-          };
-          utter.onend = () => {
-            clearInterval(envTimer);
-            finishSpeaking();
-          };
-          synth.cancel();
-          synth.speak(utter);
-          // Safety: if synthesis never fires events (some browsers + long text)
-          const guardMs = Math.min(45000, 2500 + textToSpeak.length * 90);
-          window.setTimeout(() => {
-            if (speakSessionRef.current === sessionId && synth.speaking === false && synth.pending === false) {
-              finishSpeaking();
-            }
-          }, guardMs);
-          return;
-        } catch {
-          /* fall through to timed envelope */
+      } else {
+        const chunker = new StreamingTextChunker();
+        const ready = [
+          ...chunker.push(textToSpeak),
+          ...chunker.flush(),
+        ];
+        for (const chunk of ready) {
+          player.enqueueChunk(chunk, ttsOptions?.instructions);
         }
       }
 
-      // Last resort: timed procedural speaking envelope
-      const start = Date.now();
-      const interval = window.setInterval(() => {
-        const elapsed = Date.now() - start;
-        if (speakSessionRef.current !== sessionId || elapsed > 3800) {
-          clearInterval(interval);
-          finishSpeaking();
-        } else {
-          setLipSyncVolume(0.35 + 0.45 * Math.abs(Math.sin(elapsed * 0.018)));
-        }
-      }, 60);
+      player.markStreamComplete();
     },
-    []
+    [getStreamingPlayer, selectedTtsVoicePreset]
   );
 
   // Start / Launch a configured interview session
@@ -524,15 +636,25 @@ function InterviewWorkspace() {
     setAnswerStartTime(Date.now());
     setSessionActive(true);
     setMoodTag(selectedPersona.defaultMood);
-    setGestureTag('bow');
+    triggerInterviewerGesture('bow');
     go('live-room');
     speakInterviewerText(intro, selectedPersona);
   };
 
-  // Toggle Browser SpeechRecognition STT
+  // Toggle Browser SpeechRecognition STT (supports barge-in when speaking)
   const handleToggleMicSTT = () => {
     const SpeechRec =
       (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+
+    if (micListening) {
+      speechRecRef.current?.stop();
+      setMicListening(false);
+      return;
+    }
+
+    // Immediate barge-in when the user clicks to speak during interviewer output
+    triggerBargeIn();
+
     if (!SpeechRec) {
       // Populate a realistic spoken technical response sample if browser lacks SpeechRecognition
       if (!candidateAnswerInput.trim()) {
@@ -540,12 +662,6 @@ function InterviewWorkspace() {
           'First I run EXPLAIN (ANALYZE, BUFFERS) to inspect whether PostgreSQL is performing a sequential scan or reading excessive heap pages. For the composite B-Tree index, I put the equality column status first and the range column created_at second so the index range scan remains contiguous in O(log N) time.'
         );
       }
-      return;
-    }
-
-    if (micListening) {
-      speechRecRef.current?.stop();
-      setMicListening(false);
       return;
     }
 
@@ -558,12 +674,24 @@ function InterviewWorkspace() {
       setMicListening(true);
       setInterviewerState('Listening');
 
+      rec.onspeechstart = () => {
+        if (getStreamingPlayer().isPlayingOrQueued()) {
+          triggerBargeIn();
+        }
+      };
+
       rec.onresult = (evt: any) => {
         let finalChunk = '';
+        let hasAnySpeech = false;
         for (let i = evt.resultIndex; i < evt.results.length; i++) {
+          const transcript = evt.results[i]?.[0]?.transcript || '';
+          if (transcript.trim()) hasAnySpeech = true;
           if (evt.results[i].isFinal) {
-            finalChunk += evt.results[i][0].transcript + ' ';
+            finalChunk += transcript + ' ';
           }
+        }
+        if (hasAnySpeech && getStreamingPlayer().isPlayingOrQueued()) {
+          triggerBargeIn();
         }
         if (finalChunk) {
           const now = Date.now();
@@ -584,7 +712,7 @@ function InterviewWorkspace() {
     }
   };
 
-  // Submit Candidate Answer to Adaptive Engine
+  // Submit Candidate Answer -> stream LLM tokens -> chunk & prefetch TTS -> gapless playback
   const handleSubmitCandidateAnswer = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const trimmed = candidateAnswerInput.trim();
@@ -593,33 +721,119 @@ function InterviewWorkspace() {
     setIsSubmittingTurn(true);
     setInterviewerState('Thinking');
     setMoodTag('thinking');
-    setGestureTag('head_tilt');
+    triggerInterviewerGesture('head_tilt');
 
     const durationSec = Math.max(8, Math.round((Date.now() - answerStartTime) / 1000));
     const voiceStats = analyzeVoiceTranscript(trimmed, durationSec, pauseTimestampsMs);
+    const player = getStreamingPlayer();
+    const abortController = player.beginTurnSession({
+      voicePresetId: selectedTtsVoicePreset,
+      enableRareFillers,
+      langHint: detectChunkLanguage(trimmed),
+    });
 
     try {
       const weakTopics = reports
         .filter((r) => r.overallScore < 80)
         .map((r) => r.subTopic);
 
-      const resp = await apiFetch('/api/interview/turn', {
+      const payload = {
+        mode: selectedMode,
+        subTopic: selectedSubTopic,
+        difficulty: selectedDifficulty,
+        personaId: selectedPersona.id,
+        currentQuestion,
+        candidateAnswer: trimmed,
+        askedQuestions,
+        weakTopics,
+      };
+
+      let turnData: any = null;
+      let streamedRawText = '';
+      const chunker = new StreamingTextChunker();
+      let appliedHintMood = false;
+      let appliedHintGesture = false;
+
+      const resp = await apiFetch('/api/interview/turn/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: selectedMode,
-          subTopic: selectedSubTopic,
-          difficulty: selectedDifficulty,
-          personaId: selectedPersona.id,
-          currentQuestion,
-          candidateAnswer: trimmed,
-          askedQuestions,
-          weakTopics,
-        }),
+        body: JSON.stringify(payload),
+        signal: abortController.signal,
       });
-      const turnData = await resp.json();
 
-      setInterviewerState('Evaluating');
+      if (resp.ok && resp.body) {
+        await consumeSseTurnStream(
+          resp.body,
+          {
+            onToken: (delta) => {
+              player.markFirstTokenReceived(Date.now());
+              streamedRawText += delta;
+
+              const liveSanitized = extractTagsAndSanitizeForTts(streamedRawText);
+              if (liveSanitized.cleanText) {
+                setInterviewerSpokenBanner(liveSanitized.cleanText);
+              }
+              if (!appliedHintMood && liveSanitized.moodHint) {
+                appliedHintMood = true;
+                setMoodTag(liveSanitized.moodHint);
+              }
+              if (!appliedHintGesture && liveSanitized.gestureHint) {
+                appliedHintGesture = true;
+                triggerInterviewerGesture(liveSanitized.gestureHint);
+              }
+
+              const readyChunks = chunker.push(delta);
+              for (const chunk of readyChunks) {
+                if (chunk.moodHint) setMoodTag(chunk.moodHint);
+                if (chunk.gestureHint) triggerInterviewerGesture(chunk.gestureHint);
+                player.enqueueChunk(chunk);
+              }
+            },
+            onMeta: (meta) => {
+              turnData = meta;
+            },
+          },
+          abortController.signal
+        );
+
+        const trailingChunks = chunker.flush();
+        for (const chunk of trailingChunks) {
+          player.enqueueChunk(chunk);
+        }
+        player.markStreamComplete();
+      } else {
+        // Fallback if SSE unavailable
+        const jsonResp = await apiFetch('/api/interview/turn', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: abortController.signal,
+        });
+        turnData = await jsonResp.json();
+        player.markFirstTokenReceived(Date.now());
+        for (const chunk of [...chunker.push(turnData.spoken_reply || ''), ...chunker.flush()]) {
+          player.enqueueChunk(chunk);
+        }
+        player.markStreamComplete();
+      }
+
+      if (abortController.signal.aborted) return;
+
+      if (!turnData) {
+        const cleanFallback = extractTagsAndSanitizeForTts(streamedRawText).cleanText || currentQuestion;
+        turnData = {
+          spoken_reply: cleanFallback,
+          follow_up_question: currentQuestion,
+          mood_tag: 'encouraging',
+          gesture_tag: 'nod',
+          score_for_answer: 76,
+          technical_score: 76,
+          difficulty_next: selectedDifficulty,
+          topic: selectedSubTopic,
+          strengths: ['Clear communication flow'],
+          improvements: ['Include concrete quantitative trade-offs'],
+        };
+      }
 
       const prevTotal = calculatePerformanceScore(categoryScores, weights).totalScore;
       const updatedCategories: CategoryScores = {
@@ -660,18 +874,18 @@ function InterviewWorkspace() {
       setSessionTurns((prev) => [...prev, newTurnRecord]);
       setSelectedDifficulty(turnData.difficulty_next || selectedDifficulty);
       setMoodTag(turnData.mood_tag || 'encouraging');
-      setGestureTag(turnData.gesture_tag || 'nod');
+      triggerInterviewerGesture(turnData.gesture_tag || 'nod');
       setCurrentQuestion(turnData.follow_up_question);
       setInterviewerSpokenBanner(turnData.spoken_reply);
       setAskedQuestions((prev) => [...prev, turnData.follow_up_question]);
       setCandidateAnswerInput('');
       setPauseTimestampsMs([]);
       setAnswerStartTime(Date.now());
-
-      speakInterviewerText(turnData.spoken_reply, selectedPersona);
-    } catch (err) {
-      console.error('Turn submission error:', err);
-      setInterviewerState('Listening');
+    } catch (err: any) {
+      if (err?.name !== 'AbortError') {
+        console.error('Turn submission error:', err);
+        setInterviewerState('Listening');
+      }
     } finally {
       setIsSubmittingTurn(false);
     }
@@ -1208,7 +1422,65 @@ function InterviewWorkspace() {
                 </div>
               </div>
 
-              {/* 4. Custom VRM & Room GLB Upload */}
+              {/* 4. 3D Interview Studio Environment Selection */}
+              <div>
+                <label className="block text-xs font-bold text-[#152A4C] uppercase tracking-wider mb-2.5">
+                  3D Interview Studio Environment
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setActive3dRoomMode('ultragrid')}
+                    className={`p-3.5 rounded-2xl border text-left transition-all ${
+                      active3dRoomMode === 'ultragrid'
+                        ? 'border-orange-500 bg-orange-50/50 shadow-sm ring-2 ring-orange-400/20'
+                        : 'border-slate-200 bg-white hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between mb-1">
+                      <div className="flex items-center gap-2">
+                        <div className="w-2.5 h-2.5 rounded-full bg-orange-500 animate-pulse" />
+                        <span className="text-xs font-bold text-[#152A4C]">
+                          ULTRAGRID Copenhagen Studio
+                        </span>
+                      </div>
+                      <span className="text-[10px] font-bold text-orange-600 bg-orange-100 px-2 py-0.5 rounded-md">
+                        Active 3D Model
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 leading-normal">
+                      Full isometric developer room with production workstation, sound lounge, bookshelves, guitar, and interactive points of interest.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setActive3dRoomMode('vrm-studio')}
+                    className={`p-3.5 rounded-2xl border text-left transition-all ${
+                      active3dRoomMode === 'vrm-studio'
+                        ? 'border-[#4079DA] bg-blue-50/50 shadow-sm ring-2 ring-blue-400/20'
+                        : 'border-slate-200 bg-white hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between mb-1">
+                      <div className="flex items-center gap-2">
+                        <div className="w-2.5 h-2.5 rounded-full bg-blue-500" />
+                        <span className="text-xs font-bold text-[#152A4C]">
+                          Executive VRM Studio Room
+                        </span>
+                      </div>
+                      <span className="text-[10px] font-bold text-blue-600 bg-blue-100 px-2 py-0.5 rounded-md">
+                        Classic
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 leading-normal">
+                      Professional executive broadcast studio with seated avatar desk, broadcast microphone, and dynamic camera angles.
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              {/* 5. Custom VRM & Room GLB Upload */}
               <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div>
                   <div className="text-xs font-bold text-[#152A4C]">
@@ -1267,45 +1539,130 @@ function InterviewWorkspace() {
             >
               {/* 3D Canvas Container */}
               <div className="relative h-[360px] sm:h-[420px] md:h-[480px] rounded-2xl overflow-hidden border border-slate-200 shadow-sm bg-[#0b1326]">
-                <Interviewer3DScene
-                  persona={selectedPersona}
-                  interviewerState={interviewerState}
-                  moodTag={moodTag}
-                  gestureTag={gestureTag}
-                  lipSyncVolume={lipSyncVolume}
-                  customVrmUrl={customVrmUrl ?? apiUrl('/models/interviewer.vrm')}
-                  customRoomGlbUrl={customRoomGlbUrl}
-                  cameraPreset={cameraPreset}
-                  onModelStatusChange={setModelStatusText}
-                />
+                {active3dRoomMode === 'ultragrid' ? (
+                  <UltraGridStudio3DScene
+                    persona={selectedPersona}
+                    interviewerState={interviewerState}
+                    moodTag={moodTag}
+                    lipSyncVolume={lipSyncVolume}
+                    onModelStatusChange={setModelStatusText}
+                  />
+                ) : (
+                  <Interviewer3DScene
+                    persona={selectedPersona}
+                    interviewerState={interviewerState}
+                    moodTag={moodTag}
+                    gestureTag={gestureTag}
+                    gestureEventSeq={gestureEventSeq}
+                    lipSyncVolume={lipSyncVolume}
+                    lipSyncFreqData={lipSyncFreqData}
+                    customVrmUrl={customVrmUrl ?? apiUrl('/models/interviewer.vrm')}
+                    customRoomGlbUrl={customRoomGlbUrl}
+                    cameraPreset={cameraPreset}
+                    onModelStatusChange={setModelStatusText}
+                  />
+                )}
+
+                {/* Floating Avatar PiP in UltraGrid Mode */}
+                {active3dRoomMode === 'ultragrid' && showVrmPip && (
+                  <div className="absolute top-14 right-3 z-20 w-36 sm:w-44 h-28 sm:h-32 rounded-xl overflow-hidden border-2 border-orange-500/60 shadow-2xl bg-[#070b16] animate-in fade-in zoom-in-95 duration-200">
+                    <Interviewer3DScene
+                      persona={selectedPersona}
+                      interviewerState={interviewerState}
+                      moodTag={moodTag}
+                      gestureTag={gestureTag}
+                      gestureEventSeq={gestureEventSeq}
+                      lipSyncVolume={lipSyncVolume}
+                      lipSyncFreqData={lipSyncFreqData}
+                      customVrmUrl={customVrmUrl ?? apiUrl('/models/interviewer.vrm')}
+                      cameraPreset="closeup"
+                      onModelStatusChange={setModelStatusText}
+                    />
+                    <div className="absolute bottom-1 left-1.5 right-1.5 flex items-center justify-between text-[9px] text-white/90 font-bold bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded">
+                      <span className="truncate">{selectedPersona.name}</span>
+                      <span className="text-orange-400 font-mono text-[8px] uppercase">{interviewerState}</span>
+                    </div>
+                  </div>
+                )}
 
                 {/* Top-Left Minimal Spec / State Badge */}
-                <div className="absolute top-2.5 sm:top-3 left-2.5 sm:left-3 bg-white/95 backdrop-blur-md border border-slate-200/90 shadow-sm rounded-xl px-2.5 sm:px-3 py-1.5 sm:py-2 text-[11px] sm:text-xs space-y-0.5 pointer-events-none max-w-[55%] sm:max-w-none">
-                  <div className="font-bold text-[#152A4C] truncate">
+                <div className="absolute top-2.5 sm:top-3 left-2.5 sm:left-3 bg-white/95 backdrop-blur-md border border-slate-200/90 shadow-sm rounded-xl px-2.5 sm:px-3 py-1.5 sm:py-2 text-[11px] sm:text-xs space-y-0.5 pointer-events-none max-w-[55%] sm:max-w-none z-10">
+                  <div className="font-bold text-[#152A4C] truncate flex items-center gap-1.5">
                     {selectedPersona.name} ·{' '}
-                    <span className="text-[#4079DA]">{interviewerState}</span>
+                    <span className={active3dRoomMode === 'ultragrid' ? 'text-orange-600' : 'text-[#4079DA]'}>
+                      {interviewerState}
+                    </span>
                   </div>
                   <div className="text-[10px] sm:text-[11px] font-mono text-slate-500 truncate hidden sm:block">
-                    Mood: {moodTag} · Gesture: {gestureTag} · {selectedMode} ({selectedDifficulty})
+                    {active3dRoomMode === 'ultragrid' ? 'Studio: ULTRAGRID 3D' : 'Studio: Executive VRM'} · {selectedMode} ({selectedDifficulty})
                   </div>
                 </div>
 
-                {/* Top-Right Camera Angle & Zen Mode Switcher */}
-                <div className="absolute top-2.5 sm:top-3 right-2.5 sm:right-3 flex items-center gap-1 sm:gap-1.5 bg-white/95 backdrop-blur-md border border-slate-200/90 shadow-sm rounded-xl p-1">
-                  {(['desk', 'closeup', 'wide'] as const).map((preset) => (
+                {/* Top-Right Room Switcher & Camera Angle & Zen Mode Controls */}
+                <div className="absolute top-2.5 sm:top-3 right-2.5 sm:right-3 flex items-center gap-1 sm:gap-1.5 bg-white/95 backdrop-blur-md border border-slate-200/90 shadow-sm rounded-xl p-1 z-10">
+                  {/* Segmented Room Environment Toggle */}
+                  <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200/80 mr-0.5">
                     <button
-                      key={preset}
                       type="button"
-                      onClick={() => setCameraPreset(preset)}
-                      className={`px-2 sm:px-2.5 py-1 text-[10px] sm:text-[11px] font-medium rounded-lg transition-colors capitalize whitespace-nowrap shrink-0 ${
-                        cameraPreset === preset
-                          ? 'bg-[#4079DA] text-white font-semibold'
-                          : 'text-[#152A4C] hover:bg-slate-100'
+                      onClick={() => setActive3dRoomMode('ultragrid')}
+                      className={`px-2.5 py-1 text-[10px] sm:text-[11px] font-bold rounded-md transition-all flex items-center gap-1 ${
+                        active3dRoomMode === 'ultragrid'
+                          ? 'bg-[#FF5C00] text-white shadow-xs'
+                          : 'text-[#152A4C] hover:bg-slate-200'
                       }`}
+                      title="ULTRAGRID Copenhagen Creative Developer Studio 3D"
                     >
-                      {preset}
+                      <Sparkles className="w-3 h-3 text-yellow-300 fill-current" />
+                      <span>ULTRAGRID 3D</span>
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      onClick={() => setActive3dRoomMode('vrm-studio')}
+                      className={`px-2.5 py-1 text-[10px] sm:text-[11px] font-bold rounded-md transition-all flex items-center gap-1 ${
+                        active3dRoomMode === 'vrm-studio'
+                          ? 'bg-[#4079DA] text-white shadow-xs'
+                          : 'text-[#152A4C] hover:bg-slate-200'
+                      }`}
+                      title="Executive Studio 3D Room"
+                    >
+                      <span>VRM Studio</span>
+                    </button>
+                  </div>
+
+                  {/* Toggle Speaking Avatar PiP in UltraGrid Mode */}
+                  {active3dRoomMode === 'ultragrid' && (
+                    <button
+                      type="button"
+                      onClick={() => setShowVrmPip((v) => !v)}
+                      className={`px-2 py-1 text-[10px] sm:text-[11px] font-medium rounded-lg transition-colors border ${
+                        showVrmPip
+                          ? 'bg-orange-50 text-orange-700 border-orange-200 font-semibold'
+                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                      }`}
+                      title="Toggle Speaking Avatar Floating PiP"
+                    >
+                      {showVrmPip ? 'PiP: ON' : 'PiP: OFF'}
+                    </button>
+                  )}
+
+                  {/* Camera Presets for VRM Studio */}
+                  {active3dRoomMode === 'vrm-studio' && (
+                    (['desk', 'closeup', 'wide'] as const).map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setCameraPreset(preset)}
+                        className={`px-2 sm:px-2.5 py-1 text-[10px] sm:text-[11px] font-medium rounded-lg transition-colors capitalize whitespace-nowrap shrink-0 ${
+                          cameraPreset === preset
+                            ? 'bg-[#4079DA] text-white font-semibold'
+                            : 'text-[#152A4C] hover:bg-slate-100'
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))
+                  )}
+
                   <button
                     type="button"
                     onClick={() => setZenHudCollapsed((v) => !v)}
@@ -1387,6 +1744,20 @@ function InterviewWorkspace() {
                       <Volume2 className="w-3.5 h-3.5 inline mr-1 text-[#4079DA]" />
                       <span>Replay</span>
                     </button>
+
+                    {(interviewerState === 'Speaking' ||
+                      interviewerState === 'Thinking' ||
+                      isSubmittingTurn) && (
+                      <button
+                        type="button"
+                        data-testid="barge-in-btn"
+                        onClick={triggerBargeIn}
+                        className="px-2.5 sm:px-3 py-1.5 sm:py-2 rounded-xl text-xs font-semibold bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <VolumeX className="w-3.5 h-3.5 inline mr-1" />
+                        <span>Interrupt</span>
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -1714,6 +2085,125 @@ function InterviewWorkspace() {
                       className="hidden"
                     />
                   </label>
+                </div>
+              </div>
+            </div>
+
+            {/* Bilingual Interviewer Voice Picker (Settings) */}
+            <div
+              data-testid="settings-voice-picker"
+              className="bg-white border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.04)] rounded-3xl p-6 space-y-4 text-slate-800"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Volume2 className="w-5 h-5 text-[#4079DA]" />
+                  <h2 className="text-base font-bold text-[#152A4C]">
+                    Interviewer Voice Picker (English &amp; Hindi)
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  data-testid="test-tts-voice-btn"
+                  onClick={() => {
+                    const sampleSentences: SpokenSentenceTag[] = [
+                      {
+                        text: 'Your system design breakdown was structured and clear.',
+                        lang: 'en',
+                        instructions: 'warm, encouraging, conversational tone',
+                      },
+                      {
+                        text: 'अब बताइए कि इस architecture को दस गुना scale करने पर क्या bottleneck आएगा?',
+                        lang: 'hi',
+                        instructions: 'calm, clear technical interviewer tone',
+                      },
+                    ];
+                    speakInterviewerText(
+                      sampleSentences.map((s) => s.text).join(' '),
+                      selectedPersona,
+                      {
+                        sentences: sampleSentences,
+                        voicePresetId: selectedTtsVoicePreset,
+                      }
+                    );
+                  }}
+                  className="px-3.5 py-1.5 rounded-xl bg-[#4079DA] hover:bg-[#3166C2] text-white text-xs font-semibold flex items-center gap-1.5 transition-colors shadow-sm"
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
+                  Test Voice (EN + HI)
+                </button>
+              </div>
+
+              <p className="text-xs text-slate-500">
+                Select the interviewer voice preset used across OpenRouter TTS, Fish Audio, Google
+                Cloud TTS, and Edge TTS. Sentences automatically switch voices between English and
+                Devanagari Hindi.
+              </p>
+
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                {ttsVoicePresets.map((preset) => {
+                  const isSelected = selectedTtsVoicePreset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      data-testid={`voice-preset-${preset.id}`}
+                      onClick={() => setSelectedTtsVoicePreset(preset.id)}
+                      className={`text-left p-3.5 rounded-2xl border transition-all ${
+                        isSelected
+                          ? 'border-[#4079DA] bg-[#EFF5FF] ring-2 ring-[#4079DA]/20'
+                          : 'border-slate-200 bg-slate-50/70 hover:bg-slate-100/80'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[#152A4C]">{preset.label}</span>
+                        <span
+                          className={`text-[10px] uppercase tracking-wider font-semibold px-2 py-0.5 rounded-full ${
+                            preset.gender === 'male'
+                              ? 'bg-sky-100 text-sky-800'
+                              : 'bg-rose-100 text-rose-800'
+                          }`}
+                        >
+                          {preset.gender}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-600 mt-1">{preset.description}</p>
+                      <p className="text-[10px] font-mono text-slate-400 mt-1.5 truncate">
+                        EN: {preset.previewVoices.en} | HI: {preset.previewVoices.hi}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="pt-2 border-t border-slate-100 space-y-2 text-[11px] text-slate-500">
+                <label className="flex items-center justify-between gap-2 cursor-pointer select-none text-slate-700">
+                  <span>
+                    <span className="font-semibold">Rare thinking fillers</span>{' '}
+                    <span className="text-slate-400">
+                      (occasional cached &ldquo;Hmm, okay&rdquo; / &ldquo;अच्छा&rdquo; while thinking)
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    data-testid="toggle-rare-fillers"
+                    checked={enableRareFillers}
+                    onChange={(e) => setEnableRareFillers(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-[#4079DA] focus:ring-[#4079DA]"
+                  />
+                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold text-slate-600">Fallback chain:</span>{' '}
+                    <span className="font-mono">{ttsProviderOrder.join(' -> ')}</span>
+                  </div>
+                  {ttsLastProviderUsed && (
+                    <div>
+                      <span className="font-semibold text-slate-600">Last synthesized via:</span>{' '}
+                      <span className="font-mono text-[#4079DA] font-semibold">
+                        {ttsLastProviderUsed}
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
