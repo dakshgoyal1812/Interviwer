@@ -394,6 +394,14 @@ export class StreamingTtsPlayer {
         }
       }
       // Replace gain node cleanly for next turn so a stale linearRamp never mutes future speech
+      const oldGain = gainNode;
+      setTimeout(() => {
+        try {
+          oldGain.disconnect?.();
+        } catch {
+          /* ignore */
+        }
+      }, Math.ceil(opts.fadeOutMs + 40));
       this.masterGain = null;
       this.analyser = null;
     } else {
@@ -428,11 +436,19 @@ export class StreamingTtsPlayer {
     if (!this.masterGain || !this.analyser) {
       const gain = this.audioCtx.createGain();
       gain.gain.setValueAtTime(1, this.audioCtx.currentTime);
-      const analyser = (typeof window !== 'undefined' ? getSharedAnalyser() : this.audioCtx.createAnalyser()) as any;
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.6;
+      const usingSharedCtx =
+        typeof window !== 'undefined' && this.audioCtx === (getSharedAudioContext() as unknown);
+      const analyser = (
+        usingSharedCtx ? getSharedAnalyser() : this.audioCtx.createAnalyser()
+      ) as any;
+      analyser.fftSize = 512;
+      analyser.minDecibels = -78;
+      analyser.maxDecibels = -14;
+      analyser.smoothingTimeConstant = 0.2;
       gain.connect(analyser);
-      analyser.connect(this.audioCtx.destination);
+      if (!usingSharedCtx) {
+        analyser.connect(this.audioCtx.destination);
+      }
       this.masterGain = gain;
       this.analyser = analyser;
     }
@@ -522,6 +538,11 @@ export class StreamingTtsPlayer {
 
       if (item.status === 'failed' || !item.audioBuffer) {
         if (this.onBrowserFallbackChunk) {
+          if (!this.isSpeakingActive) {
+            this.isSpeakingActive = true;
+            this.onSpeakingStateChange?.(true);
+          }
+          audioLipSyncBridge.setSpeaking(true);
           await this.onBrowserFallbackChunk(item.chunk).catch(() => {});
         }
         this.lastScheduledChunk = item.chunk;
@@ -685,7 +706,7 @@ export class StreamingTtsPlayer {
       this.analyser.getByteFrequencyData(freqData);
       const sampleRate = (this.audioCtx as any)?.sampleRate || 44100;
       const vol = audioLipSyncBridge.processSpeechBandRms(freqData, sampleRate);
-      audioLipSyncBridge.setFrame(vol, freqData, true);
+      audioLipSyncBridge.setFrame(vol, freqData, true, sampleRate);
       this.onLipSyncVolume?.(vol);
       this.onLipSyncFreqData?.(freqData, vol);
       this.lipSyncRaf = requestAnimationFrame(step);

@@ -20,11 +20,17 @@ export interface SanitizedTtsText {
 const VALID_MOODS: ReadonlySet<MoodTag> = new Set([
   'neutral',
   'happy',
-  'serious',
+  'relaxed',
+  'excited',
+  'playful',
+  'curious',
   'encouraging',
   'thinking',
   'concerned',
+  'sad',
   'surprised',
+  'serious',
+  'angry',
 ]);
 
 const VALID_GESTURES: ReadonlySet<GestureTag> = new Set([

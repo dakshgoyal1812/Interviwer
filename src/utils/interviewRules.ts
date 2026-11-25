@@ -4,11 +4,17 @@ export type InterviewerState = 'Idle' | 'Listening' | 'Thinking' | 'Speaking' | 
 export type MoodTag =
   | 'neutral'
   | 'happy'
-  | 'serious'
+  | 'relaxed'
+  | 'excited'
+  | 'playful'
+  | 'curious'
   | 'encouraging'
   | 'thinking'
   | 'concerned'
-  | 'surprised';
+  | 'sad'
+  | 'surprised'
+  | 'serious'
+  | 'angry';
 export type GestureTag = 'nod' | 'head_tilt' | 'bow' | 'explain' | 'none';
 
 export interface PerformanceWeights {
@@ -361,16 +367,22 @@ export function getAvatarAnimationParams(
     breathingRate = 0.25;
   }
 
-  if (mood === 'happy' || mood === 'encouraging') {
+  if (mood === 'happy' || mood === 'encouraging' || mood === 'relaxed' || mood === 'playful') {
     smileWeight = 0.65;
     browFurrowWeight = 0;
-  } else if (mood === 'serious') {
+  } else if (mood === 'excited') {
+    smileWeight = 0.75;
+    browFurrowWeight = 0;
+  } else if (mood === 'curious') {
+    smileWeight = 0.4;
+    browFurrowWeight = 0.08;
+  } else if (mood === 'serious' || mood === 'angry') {
     smileWeight = 0.02;
-    browFurrowWeight = 0.4;
+    browFurrowWeight = mood === 'angry' ? 0.55 : 0.4;
   } else if (mood === 'thinking') {
     smileWeight = 0.05;
     browFurrowWeight = 0.3;
-  } else if (mood === 'concerned') {
+  } else if (mood === 'concerned' || mood === 'sad') {
     smileWeight = 0.0;
     browFurrowWeight = 0.45;
   } else if (mood === 'surprised') {
@@ -397,4 +409,137 @@ export function getAvatarAnimationParams(
     headTiltRadians,
     breathingRate,
   };
+}
+
+// ============================================================================
+// WAGURI MOOD & EMPATHY MIRROR ENGINE (English, Hindi & Hinglish)
+// Ported from Waguri's feeling layer so conversational mood responds naturally
+// to user sentiment, explicit mood tags, and assistant reply keywords.
+// ============================================================================
+const USER_SENTIMENT_PATTERNS: ReadonlyArray<{ mood: MoodTag; words: readonly string[] }> = [
+  {
+    mood: 'playful',
+    words: [
+      'game', 'play', 'khel', 'khelein', 'challenge', 'masti', 'tease',
+      'joke', 'mazak', 'jeet', 'haraya', 'fun',
+    ],
+  },
+  {
+    mood: 'excited',
+    words: [
+      'amazing', 'incredible', 'lets go', "let's go", 'so happy', 'yay',
+      'maza aa gaya', 'kya baat', 'mast', 'jhakaas', 'zabardast', 'awesome',
+      'nailed it', 'solved it', 'got the offer', 'selected', 'cracked',
+    ],
+  },
+  {
+    mood: 'curious',
+    words: [
+      'recommend', 'suggest', 'which', 'kaunsa', 'konsa', 'batao', 'kaise',
+      'kyun', 'wonder', 'tell me', 'opinion', 'kya lagta', 'explain', 'how does', 'why does',
+    ],
+  },
+  {
+    mood: 'relaxed',
+    words: [
+      'chai', 'coffee', 'rest', 'aaram', 'cozy', 'chill', 'sukoon',
+      'peace', 'relax', 'take it easy', 'calm',
+    ],
+  },
+  {
+    mood: 'concerned',
+    words: [
+      'sad', 'nervous', 'anxious', 'worried', 'stressed', 'tension', 'chinta',
+      'struggling', 'stuck', 'confused', 'difficult', 'problem', 'fail', 'scared',
+      'dar lag', 'udaas', 'dukh', 'bura', 'blanked', 'forgot',
+    ],
+  },
+  {
+    mood: 'surprised',
+    words: [
+      'what?!', 'no way', 'shocking', 'kya?!', 'omg', 'really?',
+      'unbelievable', 'sach mein?', 'whoa',
+    ],
+  },
+  {
+    mood: 'happy',
+    words: [
+      'hi', 'hello', 'hey', 'kaise ho', 'kya haal', 'good morning', 'thank',
+      'shukriya', 'happy', 'great', 'hehe', 'haha', 'khush', 'achha laga', 'accha laga', 'smile',
+    ],
+  },
+];
+
+const REPLY_SENTIMENT_PATTERNS: ReadonlyArray<{ mood: MoodTag; words: readonly string[] }> = [
+  { mood: 'excited', words: ['amazing', 'zabardast', 'excellent', 'outstanding', 'spot on', 'brilliant', 'nailed'] },
+  { mood: 'encouraging', words: ['well-structured', 'solid', 'good start', 'great breakdown', 'nice', 'keep going', 'on the right track', 'shabash', 'bahut badhiya'] },
+  { mood: 'playful', words: ['tricky', 'challenge', 'interesting twist', 'let us test', 'mazedaar', 'masti'] },
+  { mood: 'curious', words: ['walk me through', 'how would you', 'why did you', 'what happens if', 'tell me more', 'socho', 'bataiye'] },
+  { mood: 'concerned', words: ['careful', 'missing', 'edge case', 'watch out', 'bottleneck', 'risk', 'caution', 'chinta mat'] },
+  { mood: 'serious', words: ['strictly', 'critical', 'production outage', 'failure mode', 'wrong', 'incorrect', 'guarantee'] },
+  { mood: 'relaxed', words: ['calm', 'steady', 'no rush', 'aaram se', 'take a breath'] },
+  { mood: 'happy', words: ['welcome', 'glad', 'happy', 'pleasure', 'smile', 'khush'] },
+];
+
+export const ALL_VALID_MOODS: readonly MoodTag[] = [
+  'neutral',
+  'happy',
+  'relaxed',
+  'excited',
+  'playful',
+  'curious',
+  'encouraging',
+  'thinking',
+  'concerned',
+  'sad',
+  'surprised',
+  'serious',
+  'angry',
+];
+
+export function isMoodTag(value: unknown): value is MoodTag {
+  return typeof value === 'string' && ALL_VALID_MOODS.includes(value as MoodTag);
+}
+
+/**
+ * Resolves the active feeling/mood for a turn or user message using Waguri's layered priority:
+ * 1. Explicit mood tag (if non-neutral)
+ * 2. User sentiment empathy mirror (EN + Hindi + Hinglish)
+ * 3. Assistant reply content keywords
+ * 4. Persona/turn baseline fallback
+ */
+export function detectConversationalMood(params: {
+  userText?: string;
+  replyText?: string;
+  taggedMood?: unknown;
+  defaultMood?: MoodTag;
+}): MoodTag {
+  const { userText, replyText, taggedMood, defaultMood = 'encouraging' } = params;
+
+  if (isMoodTag(taggedMood) && taggedMood !== 'neutral') {
+    return taggedMood;
+  }
+
+  const lowerUser = String(userText || '').toLowerCase();
+  if (lowerUser) {
+    for (const entry of USER_SENTIMENT_PATTERNS) {
+      if (entry.words.some((w) => lowerUser.includes(w))) {
+        return entry.mood;
+      }
+    }
+  }
+
+  const lowerReply = String(replyText || '').toLowerCase();
+  if (lowerReply) {
+    for (const entry of REPLY_SENTIMENT_PATTERNS) {
+      if (entry.words.some((w) => lowerReply.includes(w))) {
+        return entry.mood;
+      }
+    }
+  }
+
+  if (isMoodTag(taggedMood)) {
+    return taggedMood;
+  }
+  return defaultMood;
 }

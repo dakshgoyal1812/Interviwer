@@ -3,17 +3,18 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { VRMLoaderPlugin, VRM, VRMUtils } from '@pixiv/three-vrm';
 import {
   InterviewerState,
   MoodTag,
   GestureTag,
-  getAvatarAnimationParams,
 } from '../utils/interviewRules';
 import {
   applySeatedArmRestPose,
   createSeatedIdleClip,
   DEFAULT_VRM_MOTION_CONFIG,
+  TouchReactionType,
   VrmMotionConfig,
   VrmMotionController,
   VrmMotionTelemetry,
@@ -32,14 +33,19 @@ export interface Interviewer3DSceneProps {
   lipSyncFreqData?: Uint8Array;
   customVrmUrl?: string | null;
   customRoomGlbUrl?: string | null;
-  cameraPreset?: 'desk' | 'closeup' | 'wide';
+  cameraPreset?: 'call' | 'desk' | 'closeup' | 'wide';
+  compact?: boolean;
   onModelStatusChange?: (status: string) => void;
+  onTouchReaction?: (type: TouchReactionType) => void;
 }
 
 // Pre-allocated scratch math objects outside the render loop (Zero GC)
 const _targetCamPos = new THREE.Vector3();
 const _targetLookAt = new THREE.Vector3();
-const _currentLookAt = new THREE.Vector3(0, 1.25, 0);
+const _currentLookAt = new THREE.Vector3(0, 1.32, -0.1);
+const _tapMouse = new THREE.Vector2();
+const _tapRaycaster = new THREE.Raycaster();
+const _headPosVec = new THREE.Vector3();
 
 function createWoodGrainBumpTexture(renderer: THREE.WebGLRenderer): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
@@ -99,8 +105,10 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
   lipSyncFreqData,
   customVrmUrl = '/models/interviewer.vrm',
   customRoomGlbUrl,
-  cameraPreset = 'desk',
+  cameraPreset = 'call',
+  compact = false,
   onModelStatusChange,
+  onTouchReaction,
 }) => {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
 
@@ -121,6 +129,11 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
   useEffect(() => {
     onModelStatusChangeRef.current = onModelStatusChange;
   }, [onModelStatusChange]);
+
+  const onTouchReactionRef = useRef(onTouchReaction);
+  useEffect(() => {
+    onTouchReactionRef.current = onTouchReaction;
+  }, [onTouchReaction]);
 
   // Store latest mutable props in refs so React HUD updates never recreate the WebGL context
   const stateRef = useRef({
@@ -228,37 +241,52 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
 
     const scene = new THREE.Scene();
     sceneRef.current = scene;
-    const bgHex = 0x070b16;
+    const bgHex = 0x0c1322;
     scene.background = new THREE.Color(bgHex);
-    scene.fog = new THREE.FogExp2(bgHex, 0.085);
+    scene.fog = new THREE.FogExp2(bgHex, 0.055);
 
     // 2. Studio PBR Environment Reflection via RoomEnvironment + PMREMGenerator
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
     pmremGenerator.dispose();
 
-    // 3. Camera & Damped OrbitControls
-    const camera = new THREE.PerspectiveCamera(36, width / height, 0.1, 60);
-    camera.position.set(0, 1.42, 2.35);
+    // 3. Camera & Damped OrbitControls (natural webcam eye-level framing)
+    const getPresetCoords = (preset: 'call' | 'desk' | 'closeup' | 'wide') => {
+      if (preset === 'closeup') {
+        return { pos: [0, 1.54, 0.66] as const, look: [0, 1.49, -0.12] as const };
+      }
+      if (preset === 'call') {
+        return { pos: [0, 1.50, 0.80] as const, look: [0, 1.44, -0.12] as const };
+      }
+      if (preset === 'wide') {
+        return { pos: [0, 1.54, 2.35] as const, look: [0, 1.24, -0.12] as const };
+      }
+      return { pos: [0, 1.46, 1.48] as const, look: [0, 1.32, -0.10] as const };
+    };
+
+    const initialCoords = getPresetCoords(stateRef.current.cameraPreset);
+    const camera = new THREE.PerspectiveCamera(32, width / height, 0.1, 60);
+    camera.position.set(initialCoords.pos[0], initialCoords.pos[1], initialCoords.pos[2]);
+    _currentLookAt.set(initialCoords.look[0], initialCoords.look[1], initialCoords.look[2]);
     cameraRef.current = camera;
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.06;
-    controls.target.set(0, 1.24, 0);
-    controls.minDistance = 1.35;
+    controls.target.copy(_currentLookAt);
+    controls.minDistance = 0.50;
     controls.maxDistance = 4.2;
     controls.maxPolarAngle = Math.PI * 0.52;
     controls.minPolarAngle = Math.PI * 0.25;
     controls.update();
 
-    // 4. Studio 3-Point Lighting Rig (Warm Key + Cool Hemisphere Fill + Rim Backlight)
-    const hemiLight = new THREE.HemisphereLight(0x93c5fd, 0x0f172a, 0.85);
+    // 4. Webcam Call 3-Point Lighting + Monitor Screen Bounce & Warm Lamp Accent
+    const hemiLight = new THREE.HemisphereLight(0xbfdbfe, 0x1e1b2e, 0.9);
     hemiLight.position.set(0, 6, 0);
     scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight(0xfff1e6, 2.1);
-    keyLight.position.set(2.4, 3.8, 2.6);
+    const keyLight = new THREE.DirectionalLight(0xfff4ea, 1.65);
+    keyLight.position.set(1.8, 3.0, 2.4);
     keyLight.castShadow = !isSoftwareGl;
     if (!isSoftwareGl) {
       keyLight.shadow.mapSize.width = 1024;
@@ -275,18 +303,28 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
     }
     scene.add(keyLight);
 
-    const fillLight = new THREE.DirectionalLight(0x60a5fa, 0.75);
-    fillLight.position.set(-2.5, 2.2, 1.8);
+    const fillLight = new THREE.DirectionalLight(0x7dd3fc, 0.72);
+    fillLight.position.set(-2.2, 2.1, 1.9);
     scene.add(fillLight);
 
-    const rimSpot = new THREE.SpotLight(0x818cf8, 2.4, 10, Math.PI / 4, 0.6, 1.5);
-    rimSpot.position.set(0, 2.8, -2.2);
-    rimSpot.target.position.set(0, 1.2, 0);
+    // Subtle front laptop/monitor screen bounce light illuminating face gently without washing out skin
+    const screenBounceLight = new THREE.PointLight(0xe0f2fe, 0.28, 2.0, 1.5);
+    screenBounceLight.position.set(0, 1.24, 0.54);
+    scene.add(screenBounceLight);
+
+    // Warm golden ambient lamp glow on left shelf behind speaker for natural bokeh depth
+    const warmLampLight = new THREE.PointLight(0xffb347, 2.1, 5.2, 1.35);
+    warmLampLight.position.set(-1.15, 1.78, -1.65);
+    scene.add(warmLampLight);
+
+    const rimSpot = new THREE.SpotLight(0x93c5fd, 2.2, 10, Math.PI / 4, 0.65, 1.4);
+    rimSpot.position.set(0.3, 2.7, -2.0);
+    rimSpot.target.position.set(0, 1.35, -0.1);
     scene.add(rimSpot);
     scene.add(rimSpot.target);
     keyLightRef.current = rimSpot;
 
-    // 5. Preserved Executive Interview Room (Floor, Grid, Studio Desk, Laptop, Chair)
+    // 5. Cozy Home-Office Video Call Studio (Desk, Laptop, Mic, Shelves, Dusk Window)
     const roomGroup = new THREE.Group();
     roomGroupRef.current = roomGroup;
     scene.add(roomGroup);
@@ -299,20 +337,19 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
     const floorMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       map: floorTex,
-      roughness: 0.75,
-      metalness: 0.15,
+      roughness: 0.78,
+      metalness: 0.12,
     });
     const floorMesh = new THREE.Mesh(floorGeo, floorMat);
     floorMesh.rotation.x = -Math.PI / 2;
     floorMesh.receiveShadow = true;
     roomGroup.add(floorMesh);
 
-    // Soft radial contact shadow under desk and chair (offset Y by 0.015 to prevent Z-fighting)
     const contactShadowGeo = new THREE.CircleGeometry(1.75, 32);
     const contactShadowMat = new THREE.MeshBasicMaterial({
       color: 0x000000,
       transparent: true,
-      opacity: 0.38,
+      opacity: 0.36,
       depthWrite: false,
     });
     const contactShadowMesh = new THREE.Mesh(contactShadowGeo, contactShadowMat);
@@ -320,44 +357,136 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
     contactShadowMesh.position.set(0, 0.015, 0.25);
     roomGroup.add(contactShadowMesh);
 
-    // 5b. Studio Acoustic Back Wall with Soft Ambient Vertical Slat Strips
+    // 5b. Home-Office Back Wall with Walnut Framing, Bookshelf, Warm Lamp & Evening Window Bokeh
     const backWallGroup = new THREE.Group();
-    backWallGroup.position.set(0, 0, -3.2);
+    backWallGroup.position.set(0, 0, -2.55);
 
     const wallBase = new THREE.Mesh(
-      new THREE.BoxGeometry(16, 8, 0.2),
-      new THREE.MeshStandardMaterial({ color: 0x0a101f, roughness: 0.88, metalness: 0.05 })
+      new THREE.BoxGeometry(14, 7.5, 0.2),
+      new THREE.MeshStandardMaterial({ color: 0x111a2e, roughness: 0.9, metalness: 0.04 })
     );
-    wallBase.position.set(0, 4, 0);
+    wallBase.position.set(0, 3.7, 0);
     backWallGroup.add(wallBase);
 
-    // Vertical acoustic wood slat columns with subtle accent lighting
+    // Warm oak slat paneling on left outer edge only so behind the head stays calm & readable
     const slatMat = new THREE.MeshStandardMaterial({
-      color: 0x111c33,
+      color: 0x2a1f1d,
       bumpMap: woodBump,
       bumpScale: 0.02,
       roughness: 0.65,
-      metalness: 0.2,
+      metalness: 0.08,
     });
-    for (let x = -5.4; x <= 5.4; x += 0.45) {
-      const slat = new THREE.Mesh(new THREE.BoxGeometry(0.18, 7.2, 0.06), slatMat);
-      slat.position.set(x, 3.8, 0.12);
+    for (let x = -3.4; x <= -1.42; x += 0.22) {
+      const slat = new THREE.Mesh(new THREE.BoxGeometry(0.11, 6.2, 0.04), slatMat);
+      slat.position.set(x, 3.2, 0.11);
       backWallGroup.add(slat);
     }
+
+    // Floating walnut shelf with books & warm glowing bedside/studio lamp sphere behind left shoulder
+    const shelfPlank = new THREE.Mesh(
+      new THREE.BoxGeometry(1.05, 0.038, 0.26),
+      new THREE.MeshStandardMaterial({ color: 0x3b2820, bumpMap: woodBump, roughness: 0.55 })
+    );
+    shelfPlank.position.set(-0.92, 1.56, 0.22);
+    backWallGroup.add(shelfPlank);
+
+    const bookSpecs: Array<[number, number, number, number, number]> = [
+      [-1.30, 1.69, 0.20, 0.06, 0x3b82f6],
+      [-1.23, 1.67, 0.18, 0.055, 0x6366f1],
+      [-1.16, 1.70, 0.22, 0.05, 0x0ea5e9],
+      [-1.08, 1.66, 0.16, 0.06, 0xf59e0b],
+    ];
+    bookSpecs.forEach(([bx, by, bh, bw, col]) => {
+      const book = new THREE.Mesh(
+        new THREE.BoxGeometry(bw, bh, 0.16),
+        new THREE.MeshStandardMaterial({ color: col, roughness: 0.7 })
+      );
+      book.position.set(bx, by, 0.21);
+      backWallGroup.add(book);
+    });
+
+    // Warm glowing accent globe lamp on the shelf
+    const lampBase = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.055, 0.07, 0.05, 20),
+      new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.6, roughness: 0.3 })
+    );
+    lampBase.position.set(-0.66, 1.605, 0.22);
+    const lampOrb = new THREE.Mesh(
+      new THREE.SphereGeometry(0.09, 20, 16),
+      new THREE.MeshStandardMaterial({
+        color: 0xffedd5,
+        emissive: 0xffa94d,
+        emissiveIntensity: 2.0,
+        roughness: 0.25,
+      })
+    );
+    lampOrb.position.set(-0.66, 1.70, 0.22);
+    backWallGroup.add(lampBase, lampOrb);
+
+    // Framed minimalist art print behind center-left wall
+    const frameOuter = new THREE.Mesh(
+      new THREE.BoxGeometry(0.48, 0.60, 0.028),
+      new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.5 })
+    );
+    frameOuter.position.set(-0.48, 2.08, 0.12);
+    const frameMatte = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.40, 0.52),
+      new THREE.MeshBasicMaterial({ color: 0x1e2b45 })
+    );
+    frameMatte.position.set(-0.48, 2.08, 0.136);
+    backWallGroup.add(frameOuter, frameMatte);
+
+    // Evening window frame + twilight sky backdrop + subtle city bokeh dots behind right shoulder
+    const winGroup = new THREE.Group();
+    winGroup.position.set(1.12, 1.78, 0.12);
+    const winGlass = new THREE.Mesh(
+      new THREE.PlaneGeometry(1.15, 1.45),
+      new THREE.MeshBasicMaterial({ color: 0x13203b })
+    );
+    winGroup.add(winGlass);
+    const frameMatDark = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.45, metalness: 0.4 });
+    const mullionV = new THREE.Mesh(new THREE.BoxGeometry(0.035, 1.45, 0.04), frameMatDark);
+    mullionV.position.z = 0.015;
+    const mullionH = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.035, 0.04), frameMatDark);
+    mullionH.position.z = 0.015;
+    const borderTop = new THREE.Mesh(new THREE.BoxGeometry(1.22, 0.045, 0.05), frameMatDark);
+    borderTop.position.set(0, 0.725, 0.02);
+    const borderBot = new THREE.Mesh(new THREE.BoxGeometry(1.26, 0.055, 0.08), frameMatDark);
+    borderBot.position.set(0, -0.725, 0.03);
+    winGroup.add(mullionV, mullionH, borderTop, borderBot);
+
+    const bokehDots: Array<[number, number, number, number]> = [
+      [-0.36, 0.25, 0.032, 0xfef08a],
+      [-0.20, -0.15, 0.024, 0x93c5fd],
+      [0.24, 0.34, 0.028, 0xfdba74],
+      [0.38, -0.22, 0.034, 0xfef08a],
+      [0.14, 0.08, 0.022, 0xfda4af],
+      [-0.28, -0.42, 0.026, 0x7dd3fc],
+    ];
+    bokehDots.forEach(([dx, dy, dr, col]) => {
+      const dot = new THREE.Mesh(
+        new THREE.CircleGeometry(dr, 14),
+        new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.45 })
+      );
+      dot.position.set(dx, dy, 0.008);
+      winGroup.add(dot);
+    });
+    backWallGroup.add(winGroup);
+
     roomGroup.add(backWallGroup);
 
-    // 5c. Executive Minimalist Desk with Matte Walnut Finish & Brushed Aluminum Frame
+    // 5c. Executive Minimalist Desk (Matte Warm Slate/Walnut Top)
     const deskGroup = new THREE.Group();
     deskGroup.position.set(0, 0, 0.32);
 
     const deskTop = new THREE.Mesh(
       new THREE.BoxGeometry(1.9, 0.048, 0.82),
       new THREE.MeshStandardMaterial({
-        color: 0x1e293b,
+        color: 0x262b38,
         bumpMap: woodBump,
         bumpScale: 0.025,
-        roughness: 0.45,
-        metalness: 0.25,
+        roughness: 0.48,
+        metalness: 0.18,
       })
     );
     deskTop.position.set(0, 0.74, 0);
@@ -365,26 +494,24 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
     deskTop.receiveShadow = true;
     deskGroup.add(deskTop);
 
-    // Modern tapered metal desk frame
     const legMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.35, metalness: 0.85 });
     const legGeo = new THREE.BoxGeometry(0.045, 0.74, 0.045);
-    const legPositions = [
+    [
       [-0.88, 0.37, -0.34],
       [0.88, 0.37, -0.34],
       [-0.88, 0.37, 0.34],
       [0.88, 0.37, 0.34],
-    ];
-    legPositions.forEach(([x, y, z]) => {
+    ].forEach(([x, y, z]) => {
       const leg = new THREE.Mesh(legGeo, legMat);
       leg.position.set(x, y, z);
       leg.castShadow = !isSoftwareGl;
       deskGroup.add(leg);
     });
 
-    // Sleek Desk Accessories: Interviewer Laptop, Desk Microphone, Ambient Lightbar
+    // Sleek Desk Laptop facing the speaker (so it looks like a live video call across a laptop!)
     const laptopGroup = new THREE.Group();
-    laptopGroup.position.set(-0.35, 0.765, 0.08);
-    laptopGroup.rotation.y = 0.22;
+    laptopGroup.position.set(-0.34, 0.765, 0.06);
+    laptopGroup.rotation.y = 0.24;
 
     const laptopBase = new THREE.Mesh(
       new THREE.BoxGeometry(0.32, 0.012, 0.22),
@@ -407,9 +534,28 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
     laptopGroup.add(laptopBase, laptopScreen, screenGlow);
     deskGroup.add(laptopGroup);
 
-    // Interview Broadcast Mic on Desk
+    // Ceramic Coffee Mug + Desk Succulent Plant + Condenser Call Mic
+    const mugBody = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.038, 0.034, 0.09, 20),
+      new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.35 })
+    );
+    mugBody.position.set(-0.58, 0.81, 0.10);
+    deskGroup.add(mugBody);
+
+    const plantPot = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.055, 0.042, 0.09, 18),
+      new THREE.MeshStandardMaterial({ color: 0x9a3412, roughness: 0.75 })
+    );
+    plantPot.position.set(0.62, 0.81, 0.04);
+    const plantCanopy = new THREE.Mesh(
+      new THREE.DodecahedronGeometry(0.075, 1),
+      new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.7 })
+    );
+    plantCanopy.position.set(0.62, 0.90, 0.04);
+    deskGroup.add(plantPot, plantCanopy);
+
     const micGroup = new THREE.Group();
-    micGroup.position.set(0.42, 0.765, 0.12);
+    micGroup.position.set(0.38, 0.765, 0.10);
     const micBase = new THREE.Mesh(
       new THREE.CylinderGeometry(0.045, 0.048, 0.015, 24),
       new THREE.MeshStandardMaterial({ color: 0x0f172a, metalness: 0.8, roughness: 0.3 })
@@ -430,14 +576,14 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
 
     roomGroup.add(deskGroup);
 
-    // 5d. High-Back Ergonomic Executive Chair behind desk
+    // 5d. Low-Profile Ergonomic Chair behind shoulders (no bright flat square slab behind the head!)
     const chairGroup = new THREE.Group();
-    chairGroup.position.set(0, 0, -0.18);
+    chairGroup.position.set(0, 0, -0.22);
     const chairBack = new THREE.Mesh(
-      new THREE.BoxGeometry(0.56, 0.88, 0.08),
-      new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.6, metalness: 0.2 })
+      new THREE.BoxGeometry(0.48, 0.52, 0.06),
+      new THREE.MeshStandardMaterial({ color: 0x0b1120, roughness: 0.75, metalness: 0.12 })
     );
-    chairBack.position.set(0, 1.15, -0.22);
+    chairBack.position.set(0, 0.96, -0.20);
     chairGroup.add(chairBack);
     roomGroup.add(chairGroup);
 
@@ -468,31 +614,109 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
     };
     controls.addEventListener('start', onControlsStart);
 
+    // Interactive Waguri touch reactions (headPat / shoulderTap) on quick stationary click
+    let downX = 0;
+    let downY = 0;
+    let downAt = 0;
+    const onPointerDown = (e: PointerEvent) => {
+      downX = e.clientX;
+      downY = e.clientY;
+      downAt = performance.now();
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      const vrm = vrmRef.current;
+      if (!vrm) return;
+      const dt = performance.now() - downAt;
+      const dist = Math.hypot(e.clientX - downX, e.clientY - downY);
+      if (dt > 280 || dist > 6) return;
+
+      const rect = renderer.domElement.getBoundingClientRect();
+      _tapMouse.set(
+        ((e.clientX - rect.left) / rect.width) * 2 - 1,
+        -((e.clientY - rect.top) / rect.height) * 2 + 1
+      );
+      _tapRaycaster.setFromCamera(_tapMouse, camera);
+      const hits = _tapRaycaster.intersectObject(vrm.scene, true);
+      if (hits.length === 0) return;
+
+      const hit = hits[0];
+      let isHead = false;
+      const headBone = vrm.humanoid?.getNormalizedBoneNode('head');
+      if (headBone) {
+        headBone.getWorldPosition(_headPosVec);
+        if (hit.point.distanceTo(_headPosVec) < 0.30 || hit.point.y >= _headPosVec.y - 0.06) {
+          isHead = true;
+        }
+      } else if (hit.point.y > 1.32) {
+        isHead = true;
+      }
+
+      const reaction: TouchReactionType = isHead ? 'headPat' : 'shoulderTap';
+      motionControllerRef.current.triggerTouchReaction(reaction);
+      onTouchReactionRef.current?.(reaction);
+    };
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
+
     // 6. Frame-Rate Independent Animation Loop for VRM Only
     let frameId = 0;
     let unmounted = false;
     const clock = new THREE.Clock();
-    let blinkTimer = 0;
-    let isBlinking = false;
-    let smoothedMouthOpen = 0;
     let lastTelemetryPushTime = -1;
+    let lastTelemetry: VrmMotionTelemetry | null = null;
 
     // Expose live read-only/debug inspection handle for automated tests & dev tooling
-    (window as any).__VRM_DEBUG__ = {
-      isVrmLoaded: () => Boolean(vrmRef.current),
-      getTelemetry: () => motionControllerRef.current.getTelemetry(),
-      getConfig: () => debugConfigRef.current,
-      setConfig: (patch: Partial<VrmMotionConfig>) => {
-        setDebugConfig((prev) => ({
-          ...prev,
-          ...patch,
-          layers: patch.layers ? { ...prev.layers, ...patch.layers } : prev.layers,
-        }));
-      },
-      triggerGesture: (gesture: GestureTag) => {
-        motionControllerRef.current.triggerGestureEvent(gesture);
-      },
-    };
+    if (!compact) {
+      (window as any).__VRM_DEBUG__ = {
+        isVrmLoaded: () => Boolean(vrmRef.current),
+        getTelemetry: () => lastTelemetry || motionControllerRef.current.getTelemetry(),
+        getVowels: () => motionControllerRef.current.lipSync.getVowels(),
+        getExpressionValues: () => {
+          const vrm = vrmRef.current;
+          if (!vrm?.expressionManager) return null;
+          const out: Record<string, number> = {};
+          const keys = Object.keys((vrm.expressionManager as any).expressionMap || {});
+          for (const k of keys) {
+            out[k] = vrm.expressionManager.getValue(k) ?? 0;
+          }
+          return out;
+        },
+        getFaceMorphs: () => {
+          const vrm = vrmRef.current;
+          if (!vrm) return null;
+          const out: Record<string, number> = {};
+          vrm.scene.traverse((obj) => {
+            const mesh = obj as THREE.Mesh;
+            if (
+              mesh.name.toLowerCase().includes('face') &&
+              mesh.morphTargetDictionary &&
+              mesh.morphTargetInfluences
+            ) {
+              for (const [k, idx] of Object.entries(mesh.morphTargetDictionary)) {
+                const val = mesh.morphTargetInfluences[idx];
+                if (val && val > 0.001) out[k] = Number(val.toFixed(4));
+              }
+            }
+          });
+          return out;
+        },
+        getConfig: () => debugConfigRef.current,
+        setConfig: (patch: Partial<VrmMotionConfig>) => {
+          setDebugConfig((prev) => ({
+            ...prev,
+            ...patch,
+            layers: patch.layers ? { ...prev.layers, ...patch.layers } : prev.layers,
+          }));
+        },
+        triggerGesture: (gesture: GestureTag) => {
+          motionControllerRef.current.triggerGestureEvent(gesture);
+        },
+        triggerTouch: (type: TouchReactionType = 'headPat') => {
+          motionControllerRef.current.triggerTouchReaction(type);
+          onTouchReactionRef.current?.(type);
+        },
+      };
+    }
 
     function afterDraw(cb: () => void) {
       const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -525,27 +749,24 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
       } = stateRef.current;
 
       const bridgeFrame = audioLipSyncBridge.getFrame();
-      const effectiveLipVol = bridgeFrame.active ? bridgeFrame.volume : curLipVol;
-      const effectiveFreqData = bridgeFrame.active ? bridgeFrame.freqData : stateRef.current.lipSyncFreqData;
-      const effectiveInterviewerState = bridgeFrame.active && curState !== 'Speaking' ? 'Speaking' : curState;
+      const bridgeLive = bridgeFrame.speaking || bridgeFrame.active;
+      const effectiveLipVol = bridgeLive ? bridgeFrame.volume : curLipVol;
+      const effectiveFreqData = bridgeLive ? bridgeFrame.freqData : stateRef.current.lipSyncFreqData;
+      const effectiveSampleRate = bridgeLive ? bridgeFrame.sampleRate : 44100;
+      const effectiveInterviewerState =
+        (bridgeFrame.speaking || bridgeFrame.active) && curState !== 'Speaking' ? 'Speaking' : curState;
 
-      const animParams = getAvatarAnimationParams(effectiveInterviewerState, curMood, curGesture);
+      // Subtle laptop screen glow modulation as the interviewer speaks on the call
+      screenBounceLight.intensity = 0.26 + effectiveLipVol * 0.14;
 
       // Smooth Camera Preset Damping (moves camera only when preset switches)
       if (curPreset !== prevCamPreset) {
         prevCamPreset = curPreset;
         camPresetAnimating = true;
       }
-      if (curPreset === 'closeup') {
-        _targetCamPos.set(0, 1.48, 1.65);
-        _targetLookAt.set(0, 1.42, 0);
-      } else if (curPreset === 'wide') {
-        _targetCamPos.set(0, 1.56, 3.05);
-        _targetLookAt.set(0, 1.18, 0);
-      } else {
-        _targetCamPos.set(0, 1.42, 2.32);
-        _targetLookAt.set(0, 1.26, 0);
-      }
+      const presetCoords = getPresetCoords(curPreset);
+      _targetCamPos.set(presetCoords.pos[0], presetCoords.pos[1], presetCoords.pos[2]);
+      _targetLookAt.set(presetCoords.look[0], presetCoords.look[1], presetCoords.look[2]);
       const dampAlpha = 1 - Math.exp(-3.5 * delta);
       if (camPresetAnimating) {
         camera.position.lerp(_targetCamPos, dampAlpha);
@@ -559,7 +780,7 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
       controls.update();
 
       // Update VRM Avatar strictly in order: mixer -> procedural -> vrm.lookAt -> vrm.update(delta)
-      // Runs complete procedural lip-sync (aa, ih, ou, ee, oh), emotion blend, blink, breathing & states
+      // Runs complete procedural lip-sync (dominant vowel competition), emotion blends, saccades, blink, breathing & states
       const vrm = vrmRef.current;
       if (vrm) {
         const frameTelemetry = motionControllerRef.current.stepFrame({
@@ -574,7 +795,9 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
           gestureTag: curGesture,
           lipSyncVolume: effectiveLipVol,
           lipSyncFreqData: effectiveFreqData,
+          sampleRate: effectiveSampleRate,
         });
+        lastTelemetry = frameTelemetry;
 
         if (debugOpenRef.current && elapsed - lastTelemetryPushTime >= 0.1) {
           lastTelemetryPushTime = elapsed;
@@ -596,16 +819,29 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
       unmounted = true;
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
-      delete (window as any).__VRM_DEBUG__;
+      if (!compact) {
+        delete (window as any).__VRM_DEBUG__;
+      }
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointerup', onPointerUp);
       controls.removeEventListener('start', onControlsStart);
       window.removeEventListener('resize', onResize);
       resizeObserver.disconnect();
+      if (vrmRef.current) {
+        scene.remove(vrmRef.current.scene);
+        try {
+          VRMUtils.deepDispose(vrmRef.current.scene);
+        } catch {
+          /* ignore dispose warnings */
+        }
+        vrmRef.current = null;
+      }
       controls.dispose();
       renderer.dispose();
     };
   }, []);
 
-  // Load User's VRM Avatar Exclusively
+  // Load User's VRM Avatar Exclusively (Supports both VRM 0.x / 1.0 & Meshopt-compressed models)
   useEffect(() => {
     const vrmUrl = customVrmUrl || '/models/interviewer.vrm';
     const scene = sceneRef.current;
@@ -613,15 +849,24 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
 
     let cancelled = false;
     const loader = new GLTFLoader();
+    loader.setMeshoptDecoder(MeshoptDecoder);
     loader.register((parser) => new VRMLoaderPlugin(parser));
-    onModelStatusChangeRef.current?.('Loading interviewer.vrm into Executive Room...');
+    onModelStatusChangeRef.current?.('Loading VRM avatar into Executive Room...');
 
     const attachVrmModel = (gltf: { scene: THREE.Group; userData: Record<string, any> }): boolean => {
       const vrm = gltf.userData.vrm as VRM | undefined;
       if (!vrm) return false;
 
-      VRMUtils.removeUnnecessaryVertices(gltf.scene);
-      VRMUtils.combineSkeletons(gltf.scene);
+      try {
+        VRMUtils.removeUnnecessaryVertices(gltf.scene);
+      } catch {
+        // Interleaved buffers in meshopt-compressed VRMs cannot be pruned; safe to skip
+      }
+      try {
+        VRMUtils.removeUnnecessaryJoints(gltf.scene);
+      } catch {
+        /* safe to skip */
+      }
       VRMUtils.rotateVRM0(vrm);
 
       // Remove old VRM and mixer if present
@@ -631,6 +876,61 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
       }
       if (vrmRef.current) {
         scene.remove(vrmRef.current.scene);
+        try {
+          VRMUtils.deepDispose(vrmRef.current.scene);
+        } catch {
+          /* ignore */
+        }
+      }
+
+      // Upgrade unlit hair materials (MeshBasicMaterial) so uploaded Waguri VRMs receive soft shading
+      vrm.scene.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.isMesh && mesh.material) {
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          mats.forEach((mat: any, idx) => {
+            if (
+              mat?.name &&
+              mat.name.toLowerCase().includes('hair') &&
+              (mat.isMeshBasicMaterial || !mat.isMeshStandardMaterial) &&
+              !mat.isShaderMaterial
+            ) {
+              if (mat.map) mat.map.colorSpace = THREE.SRGBColorSpace;
+              const standardMat = new THREE.MeshStandardMaterial({
+                map: mat.map,
+                color: mat.color,
+                roughness: 0.65,
+                metalness: 0.05,
+                alphaTest: mat.alphaTest || 0.5,
+                transparent: mat.transparent,
+                side: mat.side,
+              });
+              standardMat.needsUpdate = true;
+              if (Array.isArray(mesh.material)) {
+                mesh.material[idx] = standardMat;
+              } else {
+                mesh.material = standardMat;
+              }
+            }
+          });
+        }
+      });
+
+      // Normalize custom uploaded VRMs (e.g. from waguri folder) to canonical seated height & grounding
+      const isBundledInterviewer =
+        vrmUrl.endsWith('/interviewer.vrm') || vrmUrl === '/models/interviewer.vrm';
+      if (!isBundledInterviewer) {
+        try {
+          const box = new THREE.Box3().setFromObject(vrm.scene);
+          const height = box.max.y - box.min.y;
+          if (height > 0.1 && Number.isFinite(height)) {
+            vrm.scene.scale.setScalar(1.60 / height);
+          }
+          const grounded = new THREE.Box3().setFromObject(vrm.scene);
+          vrm.scene.position.y -= grounded.min.y;
+        } catch {
+          /* leave authored transform */
+        }
       }
 
       // Seated arm rest pose + clean bone-owned AnimationMixer for arms only
@@ -655,7 +955,7 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
       motionControllerRef.current.initVrmExpressions(vrm);
 
       // Place VRM seated in the executive chair behind the desk
-      vrm.scene.position.set(0, 0, -0.12);
+      vrm.scene.position.set(0, vrm.scene.position.y, -0.12);
       scene.add(vrm.scene);
       vrmRef.current = vrm;
       onModelStatusChangeRef.current?.('Waguri VRM Model Active in Executive Room');
@@ -728,15 +1028,17 @@ export const Interviewer3DScene: React.FC<Interviewer3DSceneProps> = ({
         className="w-full h-full"
         aria-label="3D AI Interviewer Viewport"
       />
-      <VrmDebugPanel
-        open={debugOpen}
-        onToggleOpen={() => setDebugOpen((v) => !v)}
-        config={debugConfig}
-        onChangeConfig={setDebugConfig}
-        telemetry={telemetry}
-        onTriggerGesture={handleTriggerDebugGesture}
-        onResetPose={handleResetPose}
-      />
+      {!compact && (
+        <VrmDebugPanel
+          open={debugOpen}
+          onToggleOpen={() => setDebugOpen((v) => !v)}
+          config={debugConfig}
+          onChangeConfig={setDebugConfig}
+          telemetry={telemetry}
+          onTriggerGesture={handleTriggerDebugGesture}
+          onResetPose={handleResetPose}
+        />
+      )}
     </div>
   );
 };

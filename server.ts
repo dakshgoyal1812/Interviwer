@@ -35,9 +35,12 @@ import {
   SupportedCodeLanguage,
 } from './src/data/seedData.ts';
 import {
+  ALL_VALID_MOODS,
   computeNextDifficulty,
+  detectConversationalMood,
   DifficultyLevel,
   InterviewMode,
+  isMoodTag,
   MoodTag,
   GestureTag,
 } from './src/utils/interviewRules.ts';
@@ -63,10 +66,19 @@ class LlmKeyPool {
     });
     this.pool = new ApiKeyPool(keys);
     this.baseUrl = process.env.LLM_BASE_URL || 'https://openrouter.ai/api/v1';
+    const envModels = (process.env.LLM_MODELS_OPENROUTER || '')
+      .split(',')
+      .map((m) => m.trim())
+      .filter(Boolean);
+    const preferredConcrete = envModels.find(
+      (m) => m !== 'openrouter/free' && !m.includes('gpt-oss-20b')
+    );
     this.model =
       process.env.LLM_MODEL ||
-      process.env.LLM_MODELS_OPENROUTER?.split(',')[0]?.trim() ||
-      'meta-llama/llama-3.3-70b-instruct:free';
+      preferredConcrete ||
+      envModels.find((m) => m !== 'openrouter/free') ||
+      envModels[0] ||
+      'openai/gpt-oss-120b';
   }
 
   public getNextKey(exclude?: Set<string>): string | null {
@@ -107,6 +119,7 @@ function getGeminiClient(): GoogleGenAI | null {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
+      apiVersion: 'v1beta',
       headers: {
         'User-Agent': 'aistudio-build',
       },
@@ -223,7 +236,7 @@ Respond strictly in JSON with these exact keys:
 - spoken_reply: A natural 1-2 sentence reaction to their specific answer followed directly by ONE contextual follow-up or next question.
 - spoken_sentences: Array of { text: string, lang: "en" | "hi", instructions?: string } covering the exact sentences of spoken_reply in order.
 - follow_up_question: The exact follow-up or next question asked at the end of spoken_reply.
-- mood_tag: One of ["neutral", "happy", "serious", "encouraging", "thinking", "concerned", "surprised"]
+- mood_tag: One of ["neutral", "happy", "relaxed", "excited", "playful", "curious", "encouraging", "thinking", "concerned", "sad", "surprised", "serious", "angry"]
 - gesture_tag: One of ["nod", "head_tilt", "bow", "explain", "none"]
 - score_for_answer: Integer 0-100 evaluating overall quality, structure, and relevance.
 - technical_score: Integer 0-100 evaluating technical/domain depth and accuracy.
@@ -232,9 +245,9 @@ Respond strictly in JSON with these exact keys:
 - strengths: Array of 1-3 short strings noting what the candidate did well.
 - improvements: Array of 1-2 concrete suggestions for a stronger answer.`;
 
-  // 1) Try KeyPool OpenAI-compatible provider with key rotation if configured
+  // 1) Try KeyPool OpenAI-compatible provider with fast 5.5s timeout
   const triedLlmKeys = new Set<string>();
-  const maxPoolAttempts = Math.min(3, Math.max(1, keyPool.getStatus().configuredKeys));
+  const maxPoolAttempts = Math.min(2, Math.max(1, keyPool.getStatus().configuredKeys));
   for (let attempt = 0; attempt < maxPoolAttempts; attempt++) {
     const poolKey = keyPool.getNextKey(triedLlmKeys);
     if (!poolKey) break;
@@ -248,6 +261,9 @@ Respond strictly in JSON with these exact keys:
         },
         body: JSON.stringify({
           model: keyPool.model,
+          ...(keyPool.baseUrl.includes('openrouter.ai') ? { reasoning: { effort: 'low', exclude: true } } : {}),
+          max_tokens: 700,
+          temperature: 0.55,
           response_format: { type: 'json_object' },
           messages: [
             { role: 'system', content: systemPrompt },
@@ -257,7 +273,7 @@ Respond strictly in JSON with these exact keys:
             },
           ],
         }),
-        signal: AbortSignal.timeout(20000),
+        signal: AbortSignal.timeout(6500),
       });
       if (resp.status === 429 || resp.status >= 500 || resp.status === 401 || resp.status === 402 || resp.status === 403) {
         keyPool.markRateLimited(poolKey, resp.status === 429 ? 60_000 : 120_000);
@@ -268,7 +284,7 @@ Respond strictly in JSON with these exact keys:
         const rawText = data?.choices?.[0]?.message?.content;
         if (rawText) {
           const parsed = JSON.parse(rawText);
-          return normalizeTurnOutput(parsed, difficulty, subTopic, fallbackNextQuestion);
+          return normalizeTurnOutput(parsed, difficulty, subTopic, fallbackNextQuestion, candidateAnswer);
         }
       }
     } catch (err) {
@@ -277,15 +293,34 @@ Respond strictly in JSON with these exact keys:
     }
   }
 
-  // 2) Try Server-Side Gemini API (`gemini-2.5-flash`)
-  const ai = getGeminiClient();
+  // 2) Try Server-Side Gemini API (prefer gemini-3-flash-preview across newer keys, fallback gemini-2.5-flash)
+  const rawAi = getGeminiClient();
+  const ai = rawAi
+    ? {
+        models: {
+          generateContent: async (req: Parameters<typeof rawAi.models.generateContent>[0]) => {
+            let lastErr: unknown;
+            for (const model of ['gemini-3-flash-preview', 'gemini-2.5-flash']) {
+              try {
+                return await rawAi.models.generateContent({ ...req, model });
+              } catch (err) {
+                lastErr = err;
+              }
+            }
+            throw lastErr;
+          },
+        },
+      }
+    : null;
   if (ai) {
     try {
       const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
+        model: 'gemini-3-flash-preview',
         contents: `Question Asked: ${currentQuestion}\nCandidate Answer: ${candidateAnswer}`,
         config: {
           systemInstruction: systemPrompt,
+          maxOutputTokens: 700,
+          thinkingConfig: { thinkingBudget: 0 },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -332,7 +367,7 @@ Respond strictly in JSON with these exact keys:
       const text = (response.text ?? '').trim();
       if (text) {
         const parsed = JSON.parse(text);
-        return normalizeTurnOutput(parsed, difficulty, subTopic, fallbackNextQuestion);
+        return normalizeTurnOutput(parsed, difficulty, subTopic, fallbackNextQuestion, candidateAnswer);
       }
     } catch (err) {
       console.warn('Gemini turn evaluation fallback triggered:', err);
@@ -355,8 +390,22 @@ function moodToTtsInstructions(mood: MoodTag): string {
     case 'happy':
     case 'encouraging':
       return 'warm, encouraging, conversational interviewer tone';
+    case 'excited':
+      return 'bright, energetic, genuinely enthusiastic interviewer tone';
+    case 'playful':
+      return 'lighthearted, playful, friendly conversational tone';
+    case 'curious':
+      return 'engaged, curious, inquisitive interviewer tone';
+    case 'relaxed':
+      return 'calm, warm, relaxed conversational tone';
     case 'serious':
+    case 'angry':
       return 'calm, measured, serious technical interviewer tone';
+    case 'concerned':
+    case 'sad':
+      return 'gentle, empathetic, supportive interviewer tone';
+    case 'surprised':
+      return 'alert, expressive, surprised conversational tone';
     case 'thinking':
       return 'thoughtful, curious, deliberate questioning tone';
     default:
@@ -368,25 +417,19 @@ function normalizeTurnOutput(
   parsed: any,
   currentDifficulty: DifficultyLevel,
   defaultTopic: string,
-  fallbackNextQuestion: string
+  fallbackNextQuestion: string,
+  candidateAnswer = ''
 ) {
   const score = Math.max(20, Math.min(98, Number(parsed.score_for_answer) || 76));
   const techScore = Math.max(20, Math.min(98, Number(parsed.technical_score) || score));
-  const validMoods: MoodTag[] = [
-    'neutral',
-    'happy',
-    'serious',
-    'encouraging',
-    'thinking',
-    'concerned',
-    'surprised',
-  ];
   const validGestures: GestureTag[] = ['nod', 'head_tilt', 'bow', 'explain', 'none'];
-  const mood_tag: MoodTag = validMoods.includes(parsed.mood_tag)
-    ? parsed.mood_tag
-    : score >= 78
-    ? 'encouraging'
-    : 'thinking';
+  const baselineMood: MoodTag = score >= 78 ? 'encouraging' : 'thinking';
+  const mood_tag: MoodTag = detectConversationalMood({
+    userText: candidateAnswer,
+    replyText: typeof parsed.spoken_reply === 'string' ? parsed.spoken_reply : '',
+    taggedMood: isMoodTag(parsed.mood_tag) ? parsed.mood_tag : undefined,
+    defaultMood: baselineMood,
+  });
   const gesture_tag: GestureTag = validGestures.includes(parsed.gesture_tag)
     ? parsed.gesture_tag
     : score >= 75
@@ -491,11 +534,8 @@ function deterministicTurnEvaluation(params: {
   );
   const difficulty_next = computeNextDifficulty(difficulty, score_for_answer);
 
-  const mood_tag: MoodTag =
+  const baselineMood: MoodTag =
     score_for_answer >= 80 ? 'encouraging' : score_for_answer >= 65 ? 'neutral' : 'thinking';
-  const gesture_tag: GestureTag =
-    score_for_answer >= 75 ? 'nod' : score_for_answer >= 60 ? 'explain' : 'head_tilt';
-
   const feedbackPrefix =
     score_for_answer >= 80
       ? `That is a well-structured breakdown with strong technical grounding.`
@@ -504,6 +544,13 @@ function deterministicTurnEvaluation(params: {
       : `I see where you are heading, but let's dig deeper into the concrete mechanisms.`;
 
   const spoken_reply = `${feedbackPrefix} ${fallbackNextQuestion}`;
+  const mood_tag = detectConversationalMood({
+    userText: candidateAnswer,
+    replyText: spoken_reply,
+    defaultMood: baselineMood,
+  });
+  const gesture_tag: GestureTag =
+    score_for_answer >= 75 ? 'nod' : score_for_answer >= 60 ? 'explain' : 'head_tilt';
   const spoken_sentences = normalizeTaggedSentences(
     spoken_reply,
     undefined,
@@ -1094,6 +1141,7 @@ For C, when the first argument is an array type, the C signature must be (const 
           config: {
             systemInstruction:
               'You are a Principal Coding Interviewer evaluating both the candidate’s code implementation and their spoken approach explanation. Return JSON.',
+            thinkingConfig: { thinkingBudget: 0 },
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
@@ -1464,6 +1512,8 @@ For C, when the first argument is an array type, the C signature must be (const 
   const PORT = Number(process.env.PORT) || 3000;
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`InterviewX AI Server listening on http://0.0.0.0:${PORT}`);
+    // Pre-warm filler TTS cache cleanly in background so Turn #1 has instant filler latency
+    void ttsFillerCache.getFiller('en-hmm', DEFAULT_VOICE_PRESET_ID).catch(() => {});
   });
 }
 

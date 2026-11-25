@@ -14,6 +14,12 @@ import {
 import {
   Mic,
   MicOff,
+  Video,
+  VideoOff,
+  PhoneOff,
+  Captions,
+  Eye,
+  EyeOff,
   Volume2,
   VolumeX,
   Play,
@@ -43,9 +49,11 @@ import {
   CategoryScores,
   analyzeVoiceTranscript,
   calculatePerformanceScore,
+  detectConversationalMood,
   ObservablePresentationResult,
   SpokenSentenceTag,
 } from './utils/interviewRules';
+import type { TouchReactionType } from './utils/vrmMotionController';
 import {
   StreamingTextChunker,
   SpeechChunk,
@@ -223,10 +231,39 @@ function InterviewWorkspace() {
   const [modelStatusText, setModelStatusText] = useState<string>(
     'Waguri VRM Pipeline — interviewer.vrm active'
   );
-  const [cameraPreset, setCameraPreset] = useState<'desk' | 'closeup' | 'wide'>('desk');
+  const [cameraPreset, setCameraPreset] = useState<'call' | 'desk' | 'closeup' | 'wide'>('call');
   const [zenHudCollapsed, setZenHudCollapsed] = useState(false);
-  const [active3dRoomMode, setActive3dRoomMode] = useState<'ultragrid' | 'vrm-studio'>('ultragrid');
+  const [active3dRoomMode, setActive3dRoomMode] = useState<'ultragrid' | 'vrm-studio'>('vrm-studio');
   const [showVrmPip, setShowVrmPip] = useState<boolean>(true);
+  const [showSelfViewPip, setShowSelfViewPip] = useState<boolean>(true);
+  const [showCallCaptions, setShowCallCaptions] = useState<boolean>(true);
+  const [selfCameraStream, setSelfCameraStream] = useState<MediaStream | null>(null);
+  const [selfCameraError, setSelfCameraError] = useState<string | null>(null);
+  const selfPipVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [callDurationSec, setCallDurationSec] = useState<number>(0);
+
+  useEffect(() => {
+    if (activePage !== 'live-room') return;
+    const id = window.setInterval(() => {
+      setCallDurationSec((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [activePage]);
+
+  useEffect(() => {
+    const vid = selfPipVideoRef.current;
+    if (!vid) return;
+    vid.srcObject = selfCameraStream;
+    if (selfCameraStream) {
+      vid.play().catch(() => {});
+    }
+  }, [selfCameraStream, showSelfViewPip, activePage]);
+
+  const formatCallTime = (totalSec: number) => {
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  };
 
   // Configurable Performance Meter Weights (Default 40 / 25 / 20 / 15)
   const [weights, setWeights] = useState<PerformanceWeights>(DEFAULT_WEIGHTS);
@@ -242,8 +279,28 @@ function InterviewWorkspace() {
     setGestureTag(gesture);
     if (gesture !== 'none') {
       setGestureEventSeq((seq) => seq + 1);
+      window.setTimeout(() => {
+        setGestureTag((prev) => (prev === gesture ? 'none' : prev));
+      }, 1500);
     }
   }, []);
+
+  const handleVrmTouchReaction = useCallback(
+    (reaction: TouchReactionType) => {
+      if (reaction === 'headPat') {
+        setMoodTag('relaxed');
+        window.setTimeout(() => {
+          setMoodTag((prev) => (prev === 'relaxed' ? selectedPersona.defaultMood : prev));
+        }, 2400);
+      } else if (reaction === 'shoulderTap') {
+        setMoodTag('surprised');
+        window.setTimeout(() => {
+          setMoodTag((prev) => (prev === 'surprised' ? selectedPersona.defaultMood : prev));
+        }, 1500);
+      }
+    },
+    [selectedPersona.defaultMood]
+  );
   const [currentQuestion, setCurrentQuestion] = useState<string>(
     SEED_QUESTION_BANK.find((q) => q.mode === 'Technical' && q.topic === 'DBMS')?.questionText ||
       SEED_QUESTION_BANK[0].questionText
@@ -269,14 +326,68 @@ function InterviewWorkspace() {
 
   // Gapless streaming Web Audio TTS player + barge-in controller
   const streamingPlayerRef = useRef<StreamingTtsPlayer | null>(null);
+  const moodTagRef = useRef<MoodTag>(moodTag);
+  moodTagRef.current = moodTag;
+
+  // Waguri Idle Organic Emotion Cycling + Post-Speech Mood Settle-Back:
+  // Moods act as genuine conversational reactions rather than frozen masks.
+  useEffect(() => {
+    if (interviewerState === 'Speaking' || interviewerState === 'Thinking' || isSubmittingTurn) {
+      return;
+    }
+
+    const pool: MoodTag[] =
+      selectedPersona.id === 'persona-waguri-hr'
+        ? ['relaxed', 'happy', 'encouraging', 'curious', 'neutral']
+        : selectedPersona.id === 'persona-kenji-tech'
+        ? ['relaxed', 'encouraging', 'curious', 'neutral']
+        : ['neutral', 'relaxed', 'encouraging', 'curious'];
+
+    const settleTimer = window.setTimeout(() => {
+      setMoodTag((prev) => {
+        if (['surprised', 'excited', 'angry', 'sad', 'concerned'].includes(prev)) {
+          return selectedPersona.defaultMood === 'serious' ? 'neutral' : 'relaxed';
+        }
+        return prev;
+      });
+    }, 8500);
+
+    const cycleTimer = window.setInterval(() => {
+      setMoodTag((prev) => {
+        const candidates = pool.filter((m) => m !== prev);
+        return candidates[Math.floor(Math.random() * candidates.length)] || 'relaxed';
+      });
+    }, 13500);
+
+    return () => {
+      window.clearTimeout(settleTimer);
+      window.clearInterval(cycleTimer);
+    };
+  }, [interviewerState, isSubmittingTurn, selectedPersona.id, selectedPersona.defaultMood]);
+
   const browserFallbackSpeak = useCallback((chunk: SpeechChunk): Promise<void> => {
     return new Promise((resolve) => {
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
         resolve();
         return;
       }
+      let settled = false;
+      let timer = 0;
+      let safetyTimer = 0;
+
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) window.clearInterval(timer);
+        if (safetyTimer) window.clearTimeout(safetyTimer);
+        audioLipSyncBridge.reset();
+        setLipSyncVolume(0);
+        resolve();
+      };
+
       try {
         const synth = window.speechSynthesis;
+        synth.resume?.();
         const utter = new SpeechSynthesisUtterance(chunk.text);
         const targetLang = chunk.lang === 'hi' ? 'hi-IN' : 'en-IN';
         utter.lang = targetLang;
@@ -285,50 +396,89 @@ function InterviewWorkspace() {
           voices.find((v) => v.lang.toLowerCase() === targetLang.toLowerCase()) ||
           voices.find((v) => v.lang.toLowerCase().startsWith(chunk.lang));
         if (matched) utter.voice = matched;
-        utter.rate = 1.02;
-        let timer = 0;
+
+        // Subtle prosody modulation from Waguri mood engine
+        const activeMood = moodTagRef.current;
+        utter.rate =
+          activeMood === 'excited'
+            ? 1.12
+            : activeMood === 'relaxed' || activeMood === 'sad' || activeMood === 'concerned'
+            ? 0.94
+            : 1.02;
+        utter.pitch =
+          activeMood === 'excited' || activeMood === 'surprised'
+            ? 1.1
+            : activeMood === 'sad' || activeMood === 'concerned' || activeMood === 'serious'
+            ? 0.94
+            : 1.02;
+
+        // Single-vowel F1/F2 formant pairs in 256-bin space (fftSize=512, sampleRate=44100 -> 86.13 Hz/bin)
+        const vowelPairs: ReadonlyArray<[number, number]> = [
+          [9, 14],  // aa: ~800, 1200 Hz
+          [6, 23],  // ee: ~500, 2000 Hz
+          [6, 10],  // oh: ~500, 850 Hz
+          [4, 27],  // ih: ~320, 2300 Hz
+          [4, 10],  // ou: ~320, 900 Hz
+        ];
+
         let syllableIndex = 0;
-        utter.onstart = () => {
-          const t0 = Date.now();
-          const mockFreq = new Uint8Array(64);
+        let lastSyllableStep = -1;
+        const t0 = Date.now();
+        const mockFreq = new Uint8Array(256);
+
+        const startMouthCadence = () => {
+          if (timer) return;
+          audioLipSyncBridge.setSpeaking(true);
           timer = window.setInterval(() => {
             const elapsed = Date.now() - t0;
-            // Human speech cadence: 3.5 to 5.0 syllables per sec (~220ms cycle)
-            const syllablePhase = (elapsed % 220) / 220;
-            // Realistic vowel envelope: quick attack, peak vowel resonance, closure
+            const step = Math.floor(elapsed / 210);
+            if (step !== lastSyllableStep) {
+              lastSyllableStep = step;
+              syllableIndex = (syllableIndex + 1 + (step % 2)) % vowelPairs.length;
+            }
+            const syllablePhase = (elapsed % 210) / 210;
             const envelope = Math.sin(syllablePhase * Math.PI);
-            // Dynamic inter-word micro-pauses
-            const wordPause = Math.sin(elapsed * 0.0035) > 0.72 ? 0.12 : 1.0;
-            const vol = Math.max(0, Math.min(0.88, envelope * wordPause * 0.76 + (Math.random() * 0.06)));
+            const wordPause = Math.sin(elapsed * 0.0035) > 0.78 ? 0.08 : 1.0;
+            const vol = Math.max(
+              0,
+              Math.min(0.88, envelope * wordPause * 0.72 + Math.random() * 0.05)
+            );
 
-            syllableIndex = (syllableIndex + 1) % 5;
-            for (let i = 0; i < mockFreq.length; i++) mockFreq[i] = 0;
-            // Formant energy distribution to drive VRM aa, ih, ou, ee, oh morphs
-            const f1 = 4 + (syllableIndex * 3);
-            const f2 = 12 + (syllableIndex * 4);
-            if (f1 < 64) mockFreq[f1] = Math.floor(vol * 240);
-            if (f2 < 64) mockFreq[f2] = Math.floor(vol * 180);
-            mockFreq[2] = Math.floor(vol * 210);
+            mockFreq.fill(0);
+            const [f1Bin, f2Bin] = vowelPairs[syllableIndex];
+            for (let b = -1; b <= 1; b++) {
+              const idx1 = f1Bin + b;
+              const idx2 = f2Bin + b;
+              const falloff = b === 0 ? 1 : 0.65;
+              if (idx1 > 0 && idx1 < mockFreq.length) {
+                mockFreq[idx1] = Math.floor(vol * 235 * falloff);
+              }
+              if (idx2 > 0 && idx2 < mockFreq.length) {
+                mockFreq[idx2] = Math.floor(vol * 195 * falloff);
+              }
+            }
 
-            audioLipSyncBridge.setFrame(vol, mockFreq, true);
+            audioLipSyncBridge.setFrame(vol, mockFreq, true, 44100);
             const now = Date.now();
             if (now - lastUiLipSyncUpdateRef.current >= 80) {
               lastUiLipSyncUpdateRef.current = now;
               setLipSyncVolume(vol);
             }
-          }, 35);
+          }, 32);
         };
-        const finish = () => {
-          if (timer) clearInterval(timer);
-          audioLipSyncBridge.reset();
-          setLipSyncVolume(0);
-          resolve();
-        };
+
+        utter.onstart = startMouthCadence;
         utter.onend = finish;
         utter.onerror = finish;
+        // Start mouth cadence immediately in case browser speechSynthesis delays onstart
+        startMouthCadence();
+        safetyTimer = window.setTimeout(
+          finish,
+          Math.max(4500, Math.min(25000, chunk.text.length * 140))
+        );
         synth.speak(utter);
       } catch {
-        resolve();
+        finish();
       }
     });
   }, []);
@@ -337,10 +487,10 @@ function InterviewWorkspace() {
     if (!streamingPlayerRef.current) {
       streamingPlayerRef.current = new StreamingTtsPlayer({
         prefetchAhead: 2,
-        naturalPauseMs: 120,
-        commaPauseMs: 90,
+        naturalPauseMs: 95,
+        commaPauseMs: 70,
         bargeInFadeOutMs: 100,
-        fillerDelayMs: 420,
+        fillerDelayMs: 280,
         fillerCooldownMs: 28_000,
         fillerProbability: 0.3,
         fetchImpl: (input, init) =>
@@ -641,7 +791,6 @@ function InterviewWorkspace() {
     setAnswerStartTime(Date.now());
     setSessionActive(true);
     setMoodTag(selectedPersona.defaultMood);
-    triggerInterviewerGesture('bow');
     go('live-room');
     speakInterviewerText(intro, selectedPersona);
   };
@@ -725,8 +874,15 @@ function InterviewWorkspace() {
 
     setIsSubmittingTurn(true);
     setInterviewerState('Thinking');
-    setMoodTag('thinking');
-    triggerInterviewerGesture('head_tilt');
+    const immediateUserMood = detectConversationalMood({
+      userText: trimmed,
+      defaultMood: 'thinking',
+    });
+    setMoodTag(
+      ['concerned', 'excited', 'surprised', 'curious', 'playful'].includes(immediateUserMood)
+        ? immediateUserMood
+        : 'thinking'
+    );
 
     const durationSec = Math.max(8, Math.round((Date.now() - answerStartTime) / 1000));
     const voiceStats = analyzeVoiceTranscript(trimmed, durationSec, pauseTimestampsMs);
@@ -755,7 +911,10 @@ function InterviewWorkspace() {
 
       let turnData: any = null;
       let streamedRawText = '';
-      const chunker = new StreamingTextChunker();
+      const chunker = new StreamingTextChunker({
+        minFirstChunkWordsForComma: 4,
+        maxFirstChunkWordsWithoutPunctuation: 14,
+      });
       let appliedHintMood = false;
       let appliedHintGesture = false;
 
@@ -1435,31 +1594,6 @@ function InterviewWorkspace() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <button
                     type="button"
-                    onClick={() => setActive3dRoomMode('ultragrid')}
-                    className={`p-3.5 rounded-2xl border text-left transition-all ${
-                      active3dRoomMode === 'ultragrid'
-                        ? 'border-orange-500 bg-orange-50/50 shadow-sm ring-2 ring-orange-400/20'
-                        : 'border-slate-200 bg-white hover:bg-slate-50'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between mb-1">
-                      <div className="flex items-center gap-2">
-                        <div className="w-2.5 h-2.5 rounded-full bg-orange-500 animate-pulse" />
-                        <span className="text-xs font-bold text-[#152A4C]">
-                          ULTRAGRID Copenhagen Studio
-                        </span>
-                      </div>
-                      <span className="text-[10px] font-bold text-orange-600 bg-orange-100 px-2 py-0.5 rounded-md">
-                        Active 3D Model
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-slate-500 leading-normal">
-                      Full isometric developer room with production workstation, sound lounge, bookshelves, guitar, and interactive points of interest.
-                    </p>
-                  </button>
-
-                  <button
-                    type="button"
                     onClick={() => setActive3dRoomMode('vrm-studio')}
                     className={`p-3.5 rounded-2xl border text-left transition-all ${
                       active3dRoomMode === 'vrm-studio'
@@ -1469,17 +1603,42 @@ function InterviewWorkspace() {
                   >
                     <div className="flex items-center justify-between mb-1">
                       <div className="flex items-center gap-2">
-                        <div className="w-2.5 h-2.5 rounded-full bg-blue-500" />
+                        <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
                         <span className="text-xs font-bold text-[#152A4C]">
-                          Executive VRM Studio Room
+                          1-on-1 Video Call Studio (VRM)
                         </span>
                       </div>
                       <span className="text-[10px] font-bold text-blue-600 bg-blue-100 px-2 py-0.5 rounded-md">
-                        Classic
+                        Live Call View
                       </span>
                     </div>
                     <p className="text-[11px] text-slate-500 leading-normal">
-                      Professional executive broadcast studio with seated avatar desk, broadcast microphone, and dynamic camera angles.
+                      Face-to-face home-office video call framing with eye contact, live audio visualizer, captions, and your self-view PiP tile.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setActive3dRoomMode('ultragrid')}
+                    className={`p-3.5 rounded-2xl border text-left transition-all ${
+                      active3dRoomMode === 'ultragrid'
+                        ? 'border-orange-500 bg-orange-50/50 shadow-sm ring-2 ring-orange-400/20'
+                        : 'border-slate-200 bg-white hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between mb-1">
+                      <div className="flex items-center gap-2">
+                        <div className="w-2.5 h-2.5 rounded-full bg-orange-500" />
+                        <span className="text-xs font-bold text-[#152A4C]">
+                          ULTRAGRID Copenhagen Studio
+                        </span>
+                      </div>
+                      <span className="text-[10px] font-bold text-orange-600 bg-orange-100 px-2 py-0.5 rounded-md">
+                        3D Room
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-500 leading-normal">
+                      Full isometric developer room with workstation, sound lounge, bookshelves, guitar, and floating avatar PiP.
                     </p>
                   </button>
                 </div>
@@ -1542,8 +1701,14 @@ function InterviewWorkspace() {
                 zenHudCollapsed ? 'lg:col-span-12' : 'lg:col-span-8'
               } space-y-4 transition-all`}
             >
-              {/* 3D Canvas Container */}
-              <div className="relative h-[360px] sm:h-[420px] md:h-[480px] rounded-2xl overflow-hidden border border-slate-200 shadow-sm bg-[#0b1326]">
+              {/* 3D Video Call Viewport */}
+              <div
+                className={`relative h-[430px] sm:h-[500px] md:h-[540px] rounded-2xl overflow-hidden bg-[#0b1120] transition-all ${
+                  interviewerState === 'Speaking' || lipSyncVolume > 0.05
+                    ? 'border-2 border-emerald-400/75 ring-2 ring-emerald-400/25 shadow-[0_12px_36px_-10px_rgba(16,185,129,0.45)]'
+                    : 'border border-slate-800 shadow-lg'
+                }`}
+              >
                 {active3dRoomMode === 'ultragrid' ? (
                   <UltraGridStudio3DScene
                     persona={selectedPersona}
@@ -1565,6 +1730,7 @@ function InterviewWorkspace() {
                     customRoomGlbUrl={customRoomGlbUrl}
                     cameraPreset={cameraPreset}
                     onModelStatusChange={setModelStatusText}
+                    onTouchReaction={handleVrmTouchReaction}
                   />
                 )}
 
@@ -1581,7 +1747,9 @@ function InterviewWorkspace() {
                       lipSyncFreqData={lipSyncFreqData}
                       customVrmUrl={customVrmUrl ?? apiUrl('/models/interviewer.vrm')}
                       cameraPreset="closeup"
+                      compact
                       onModelStatusChange={setModelStatusText}
+                      onTouchReaction={handleVrmTouchReaction}
                     />
                     <div className="absolute bottom-1 left-1.5 right-1.5 flex items-center justify-between text-[9px] text-white/90 font-bold bg-black/70 backdrop-blur-sm px-1.5 py-0.5 rounded">
                       <span className="truncate">{selectedPersona.name}</span>
@@ -1590,59 +1758,103 @@ function InterviewWorkspace() {
                   </div>
                 )}
 
-                {/* Top-Left Minimal Spec / State Badge */}
-                <div className="absolute top-2.5 sm:top-3 left-2.5 sm:left-3 bg-white/95 backdrop-blur-md border border-slate-200/90 shadow-sm rounded-xl px-2.5 sm:px-3 py-1.5 sm:py-2 text-[11px] sm:text-xs space-y-0.5 pointer-events-none max-w-[55%] sm:max-w-none z-10">
-                  <div className="font-bold text-[#152A4C] truncate flex items-center gap-1.5">
-                    {selectedPersona.name} ·{' '}
-                    <span className={active3dRoomMode === 'ultragrid' ? 'text-orange-600' : 'text-[#4079DA]'}>
-                      {interviewerState}
+                {/* Top-Left Live Video Call Header Pill */}
+                <div className="absolute top-3 left-3 flex items-center gap-2.5 bg-slate-950/75 backdrop-blur-md border border-white/10 text-white shadow-lg rounded-full px-3 py-1.5 text-[11px] sm:text-xs pointer-events-none max-w-[58%] sm:max-w-none z-10">
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        interviewerState === 'Speaking' || lipSyncVolume > 0.05
+                          ? 'bg-emerald-400 animate-pulse'
+                          : micListening
+                          ? 'bg-rose-400 animate-pulse'
+                          : 'bg-sky-400'
+                      }`}
+                    />
+                    <span className="font-mono text-[10px] text-slate-300 tabular-nums">
+                      {formatCallTime(callDurationSec)}
                     </span>
-                  </div>
-                  <div className="text-[10px] sm:text-[11px] font-mono text-slate-500 truncate hidden sm:block">
-                    {active3dRoomMode === 'ultragrid' ? 'Studio: ULTRAGRID 3D' : 'Studio: Executive VRM'} · {selectedMode} ({selectedDifficulty})
-                  </div>
+                  </span>
+                  <span className="h-3 w-px bg-white/15 shrink-0" />
+                  <span className="font-semibold truncate">{selectedPersona.name}</span>
+                  {/* Live speaking waveform equalizer bars */}
+                  <span
+                    className="flex items-end gap-0.5 h-3 shrink-0"
+                    aria-hidden="true"
+                  >
+                    {[0.45, 0.95, 0.7, 0.5].map((scale, idx) => {
+                      const active = interviewerState === 'Speaking' || lipSyncVolume > 0.05;
+                      const barPct = active
+                        ? Math.max(25, Math.min(100, Math.round((0.3 + lipSyncVolume * 0.9) * scale * 100)))
+                        : 25;
+                      return (
+                        <span
+                          key={idx}
+                          className={`w-0.5 rounded-full transition-all duration-75 ${
+                            active ? 'bg-emerald-400' : 'bg-slate-500/70'
+                          }`}
+                          style={{ height: `${barPct}%` }}
+                        />
+                      );
+                    })}
+                  </span>
+                  <span
+                    className={`text-[10px] font-medium shrink-0 hidden sm:inline ${
+                      interviewerState === 'Speaking'
+                        ? 'text-emerald-300'
+                        : interviewerState === 'Thinking'
+                        ? 'text-amber-300'
+                        : 'text-sky-300'
+                    }`}
+                  >
+                    {interviewerState === 'Speaking'
+                      ? 'Speaking'
+                      : interviewerState === 'Thinking'
+                      ? 'Thinking'
+                      : interviewerState === 'Listening'
+                      ? 'Listening to you'
+                      : 'On Call'}
+                  </span>
+                  <span className="text-[10px] text-slate-400 capitalize hidden md:inline">
+                    · {moodTag}
+                  </span>
                 </div>
 
-                {/* Top-Right Room Switcher & Camera Angle & Zen Mode Controls */}
-                <div className="absolute top-2.5 sm:top-3 right-2.5 sm:right-3 flex items-center gap-1 sm:gap-1.5 bg-white/95 backdrop-blur-md border border-slate-200/90 shadow-sm rounded-xl p-1 z-10">
-                  {/* Segmented Room Environment Toggle */}
-                  <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200/80 mr-0.5">
+                {/* Top-Right Compact Call Camera & Mode Switcher */}
+                <div className="absolute top-3 right-3 flex items-center gap-1 bg-slate-950/75 backdrop-blur-md border border-white/10 shadow-lg rounded-full p-1 z-10 text-white">
+                  <div className="flex items-center bg-white/5 p-0.5 rounded-full mr-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setActive3dRoomMode('vrm-studio')}
+                      className={`px-2.5 py-1 text-[10px] sm:text-[11px] font-semibold rounded-full transition-all ${
+                        active3dRoomMode === 'vrm-studio'
+                          ? 'bg-[#4079DA] text-white shadow-xs'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                      title="1-on-1 Video Call Studio"
+                    >
+                      <span>Video Call</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => setActive3dRoomMode('ultragrid')}
-                      className={`px-2.5 py-1 text-[10px] sm:text-[11px] font-bold rounded-md transition-all flex items-center gap-1 ${
+                      className={`px-2 py-1 text-[10px] sm:text-[11px] font-semibold rounded-full transition-all flex items-center gap-1 ${
                         active3dRoomMode === 'ultragrid'
                           ? 'bg-[#FF5C00] text-white shadow-xs'
-                          : 'text-[#152A4C] hover:bg-slate-200'
+                          : 'text-slate-300 hover:text-white'
                       }`}
                       title="ULTRAGRID Copenhagen Creative Developer Studio 3D"
                     >
                       <Sparkles className="w-3 h-3 text-yellow-300 fill-current" />
-                      <span>ULTRAGRID 3D</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActive3dRoomMode('vrm-studio')}
-                      className={`px-2.5 py-1 text-[10px] sm:text-[11px] font-bold rounded-md transition-all flex items-center gap-1 ${
-                        active3dRoomMode === 'vrm-studio'
-                          ? 'bg-[#4079DA] text-white shadow-xs'
-                          : 'text-[#152A4C] hover:bg-slate-200'
-                      }`}
-                      title="Executive Studio 3D Room"
-                    >
-                      <span>VRM Studio</span>
+                      <span className="hidden sm:inline">ULTRAGRID</span>
                     </button>
                   </div>
 
-                  {/* Toggle Speaking Avatar PiP in UltraGrid Mode */}
                   {active3dRoomMode === 'ultragrid' && (
                     <button
                       type="button"
                       onClick={() => setShowVrmPip((v) => !v)}
-                      className={`px-2 py-1 text-[10px] sm:text-[11px] font-medium rounded-lg transition-colors border ${
-                        showVrmPip
-                          ? 'bg-orange-50 text-orange-700 border-orange-200 font-semibold'
-                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                      className={`px-2 py-1 text-[10px] font-medium rounded-full transition-colors ${
+                        showVrmPip ? 'bg-orange-500/20 text-orange-200' : 'text-slate-300 hover:bg-white/10'
                       }`}
                       title="Toggle Speaking Avatar Floating PiP"
                     >
@@ -1650,65 +1862,227 @@ function InterviewWorkspace() {
                     </button>
                   )}
 
-                  {/* Camera Presets for VRM Studio */}
-                  {active3dRoomMode === 'vrm-studio' && (
-                    (['desk', 'closeup', 'wide'] as const).map((preset) => (
+                  {active3dRoomMode === 'vrm-studio' &&
+                    (['call', 'closeup', 'desk', 'wide'] as const).map((preset) => (
                       <button
                         key={preset}
                         type="button"
                         onClick={() => setCameraPreset(preset)}
-                        className={`px-2 sm:px-2.5 py-1 text-[10px] sm:text-[11px] font-medium rounded-lg transition-colors capitalize whitespace-nowrap shrink-0 ${
+                        className={`px-2 py-1 text-[10px] sm:text-[11px] font-medium rounded-full transition-colors capitalize whitespace-nowrap shrink-0 ${
                           cameraPreset === preset
-                            ? 'bg-[#4079DA] text-white font-semibold'
-                            : 'text-[#152A4C] hover:bg-slate-100'
+                            ? 'bg-white/20 text-white font-semibold'
+                            : 'text-slate-300 hover:text-white hover:bg-white/10'
                         }`}
                       >
                         {preset}
                       </button>
-                    ))
-                  )}
+                    ))}
 
                   <button
                     type="button"
                     onClick={() => setZenHudCollapsed((v) => !v)}
-                    className="px-2 sm:px-2.5 py-1 text-[10px] sm:text-[11px] font-medium text-[#152A4C] hover:bg-slate-200 bg-slate-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                    title="Toggle Side Telemetry Panel (Zen Mode)"
+                    className="px-2.5 py-1 text-[10px] sm:text-[11px] font-medium text-slate-200 hover:bg-white/10 rounded-full transition-colors whitespace-nowrap shrink-0"
+                    title="Expand Video Call Widescreen (Zen View)"
                   >
                     {zenHudCollapsed ? (
                       <>
                         <ChevronUp className="w-3 h-3 inline mr-1" />
-                        <span className="hidden sm:inline">Show Telemetry</span>
+                        <span className="hidden sm:inline">Telemetry</span>
                         <span className="sm:hidden">HUD</span>
                       </>
                     ) : (
                       <>
                         <ChevronDown className="w-3 h-3 inline mr-1" />
-                        <span className="hidden sm:inline">Zen View</span>
+                        <span className="hidden sm:inline">Expand Call</span>
                         <span className="sm:hidden">Zen</span>
                       </>
                     )}
                   </button>
                 </div>
 
-                {/* Spoken Question Subtitle Overlay at Bottom of 3D Viewport */}
-                <div className="absolute bottom-2.5 sm:bottom-3 left-2.5 sm:left-3 right-2.5 sm:right-3 bg-white/95 backdrop-blur-md border border-slate-200/90 shadow-md rounded-xl p-2.5 sm:p-3.5 space-y-1">
-                  <div className="flex items-center justify-between text-[10px] sm:text-[11px] text-slate-500">
-                    <span className="font-bold text-[#4079DA] truncate">
-                      Turn #{sessionTurns.length + 1} · {selectedSubTopic} ({selectedDifficulty})
-                    </span>
+                {/* Candidate Self-View PiP Video Tile ("You" on the Call) */}
+                {showSelfViewPip && (
+                  <div
+                    className={`absolute bottom-16 right-3 z-20 w-32 sm:w-40 h-22 sm:h-28 rounded-xl overflow-hidden bg-slate-900 shadow-2xl border transition-all ${
+                      micListening
+                        ? 'border-emerald-400 ring-2 ring-emerald-400/30'
+                        : 'border-white/20'
+                    }`}
+                  >
+                    {consentGranted && cameraEnabled && selfCameraStream ? (
+                      <video
+                        ref={selfPipVideoRef}
+                        muted
+                        playsInline
+                        autoPlay
+                        className="w-full h-full object-cover -scale-x-100"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex flex-col items-center justify-center bg-gradient-to-br from-slate-800 to-slate-900 text-slate-300 px-2">
+                        <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-full bg-[#4079DA]/30 border border-[#4079DA]/60 flex items-center justify-center text-xs font-bold text-white mb-1">
+                          {(candidateProfile.name || 'You').slice(0, 2).toUpperCase()}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!consentGranted) setConsentGranted(true);
+                            setCameraEnabled(true);
+                          }}
+                          className="text-[9px] font-medium text-sky-300 hover:text-sky-200 underline underline-offset-2"
+                        >
+                          {consentGranted && cameraEnabled
+                            ? selfCameraError
+                              ? 'Cam Unavailable'
+                              : 'Cam Starting...'
+                            : 'Turn On Cam'}
+                        </button>
+                      </div>
+                    )}
+                    <div className="absolute top-1 right-1">
+                      <button
+                        type="button"
+                        onClick={() => setShowSelfViewPip(false)}
+                        title="Hide self view"
+                        className="w-5 h-5 rounded-full bg-black/55 hover:bg-black/80 text-white/80 hover:text-white flex items-center justify-center transition-colors"
+                      >
+                        <EyeOff className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                    <div className="absolute bottom-1 left-1.5 right-1.5 flex items-center justify-between pointer-events-none">
+                      <span className="px-1.5 py-0.5 rounded bg-black/65 backdrop-blur-xs text-[9px] font-semibold text-white flex items-center gap-1">
+                        {micListening ? (
+                          <Mic className="w-2.5 h-2.5 text-emerald-400" />
+                        ) : (
+                          <MicOff className="w-2.5 h-2.5 text-rose-300" />
+                        )}
+                        You
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Live Closed Captions Overlay (Dark Frosted Glass, Keeps Face & Desk Clear) */}
+                {showCallCaptions && (
+                  <div
+                    className={`absolute bottom-16 left-3 ${
+                      showSelfViewPip ? 'right-36 sm:right-46' : 'right-3'
+                    } bg-slate-950/70 backdrop-blur-md border border-white/10 shadow-xl rounded-xl px-3 py-2 text-white pointer-events-none z-10`}
+                  >
+                    <div className="flex items-center gap-2 text-[10px] text-sky-300 font-semibold mb-0.5">
+                      <span>Turn #{sessionTurns.length + 1}</span>
+                      <span className="text-slate-400">·</span>
+                      <span className="text-slate-300">
+                        {selectedSubTopic} ({selectedDifficulty})
+                      </span>
+                    </div>
+                    <p className="text-[11px] sm:text-xs text-slate-100 leading-snug line-clamp-2">
+                      {interviewerSpokenBanner}
+                    </p>
+                  </div>
+                )}
+
+                {/* Floating Video Call Bottom Action Bar (Zoom / Meet Style) */}
+                <div className="absolute bottom-2.5 inset-x-0 flex justify-center px-3 z-20 pointer-events-none">
+                  <div className="pointer-events-auto flex items-center gap-1.5 bg-slate-950/85 backdrop-blur-md border border-white/15 rounded-full px-2.5 py-1.5 shadow-2xl text-white">
+                    <button
+                      type="button"
+                      onClick={handleToggleMicSTT}
+                      title={micListening ? 'Mute microphone' : 'Unmute & speak answer'}
+                      className={`p-2 sm:px-3 sm:py-1.5 rounded-full text-[11px] font-semibold flex items-center gap-1.5 transition-all ${
+                        micListening
+                          ? 'bg-emerald-500 text-white shadow-sm'
+                          : 'bg-white/10 hover:bg-white/20 text-slate-100'
+                      }`}
+                    >
+                      {micListening ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5 text-rose-300" />}
+                      <span className="hidden sm:inline">{micListening ? 'Mic Live' : 'Mic Off'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!consentGranted) {
+                          setConsentGranted(true);
+                          setCameraEnabled(true);
+                        } else {
+                          setCameraEnabled((v) => !v);
+                        }
+                      }}
+                      title={consentGranted && cameraEnabled ? 'Turn off camera' : 'Turn on camera'}
+                      className={`p-2 sm:px-2.5 sm:py-1.5 rounded-full text-[11px] font-medium flex items-center gap-1 transition-all ${
+                        consentGranted && cameraEnabled
+                          ? 'bg-white/10 hover:bg-white/20 text-white'
+                          : 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-400/30'
+                      }`}
+                    >
+                      {consentGranted && cameraEnabled ? (
+                        <Video className="w-3.5 h-3.5" />
+                      ) : (
+                        <VideoOff className="w-3.5 h-3.5" />
+                      )}
+                      <span className="hidden md:inline">{consentGranted && cameraEnabled ? 'Cam' : 'Cam Off'}</span>
+                    </button>
+
                     <button
                       type="button"
                       onClick={() => speakInterviewerText(currentQuestion, selectedPersona)}
-                      className="text-[#152A4C] hover:text-[#4079DA] font-semibold flex items-center gap-1 shrink-0 ml-2"
+                      title="Repeat Question aloud"
+                      className="px-2.5 py-1.5 rounded-full text-[11px] font-medium bg-white/10 hover:bg-white/20 text-white flex items-center gap-1 transition-colors"
                     >
-                      <Volume2 className="w-3.5 h-3.5 text-[#4079DA]" />
+                      <Volume2 className="w-3.5 h-3.5 text-sky-300" />
                       <span className="hidden sm:inline">Repeat Question</span>
-                      <span className="sm:hidden">Repeat</span>
+                    </button>
+
+                    {(interviewerState === 'Speaking' ||
+                      interviewerState === 'Thinking' ||
+                      isSubmittingTurn) && (
+                      <button
+                        type="button"
+                        onClick={triggerBargeIn}
+                        title="Interrupt interviewer speech"
+                        className="px-2.5 py-1.5 rounded-full text-[11px] font-semibold bg-amber-500/90 hover:bg-amber-400 text-slate-950 flex items-center gap-1 transition-colors"
+                      >
+                        <VolumeX className="w-3.5 h-3.5" />
+                        <span>Interrupt</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setShowCallCaptions((v) => !v)}
+                      title="Toggle Live Captions"
+                      className={`p-2 rounded-full transition-colors ${
+                        showCallCaptions
+                          ? 'bg-sky-500/25 text-sky-200 border border-sky-400/30'
+                          : 'bg-white/10 hover:bg-white/20 text-slate-300'
+                      }`}
+                    >
+                      <Captions className="w-3.5 h-3.5" />
+                    </button>
+
+                    {!showSelfViewPip && (
+                      <button
+                        type="button"
+                        onClick={() => setShowSelfViewPip(true)}
+                        title="Show Self-View PiP"
+                        className="p-2 rounded-full bg-white/10 hover:bg-white/20 text-slate-200 transition-colors"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+
+                    <span className="h-4 w-px bg-white/15 mx-0.5" />
+
+                    <button
+                      type="button"
+                      onClick={handleFinishAndGenerateReport}
+                      title="End Call & Generate Report"
+                      className="px-3 py-1.5 rounded-full text-[11px] font-bold bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1 transition-colors shadow-sm"
+                    >
+                      <PhoneOff className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">End Call</span>
                     </button>
                   </div>
-                  <p className="text-xs sm:text-sm font-medium text-[#152A4C] leading-snug line-clamp-3 sm:line-clamp-none">
-                    {interviewerSpokenBanner}
-                  </p>
                 </div>
               </div>
 
@@ -1815,8 +2189,7 @@ function InterviewWorkspace() {
             </div>
 
             {/* Right Telemetry Column: Performance Meter + Voice Stats + MediaPipe Webcam */}
-            {!zenHudCollapsed && (
-              <div className="lg:col-span-4 space-y-4">
+            <div className={zenHudCollapsed ? 'hidden' : 'lg:col-span-4 space-y-4'}>
                 {/* 1. Estimated Interview Performance Score Meter (0-100) */}
                 <div className="bg-white border border-slate-200/80 shadow-[0_4px_24px_-4px_rgba(15,23,42,0.04)] rounded-2xl p-4.5 space-y-3 text-slate-800">
                   <div className="flex items-center justify-between">
@@ -1972,9 +2345,10 @@ function InterviewWorkspace() {
                   onGrantConsent={() => setConsentGranted(true)}
                   onToggleCamera={() => setCameraEnabled((v) => !v)}
                   onMetricsUpdate={setPresentationMetrics}
+                  onStreamChange={setSelfCameraStream}
+                  onCameraError={setSelfCameraError}
                 />
               </div>
-            )}
           </div>
         )}
 

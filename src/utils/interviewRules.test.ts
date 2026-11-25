@@ -88,3 +88,35 @@ test('getAvatarAnimationParams maps Listening and Speaking states to VRM paramet
     assert.equal(calm.headTiltRadians, 0);
   }
 });
+
+import { detectConversationalMood } from './interviewRules';
+
+test('detectConversationalMood mirrors English and Hinglish sentiment like Waguri feeling engine', () => {
+  assert.equal(
+    detectConversationalMood({ userText: 'Yaar main thoda stuck aur stressed hoon is question mein' }),
+    'concerned'
+  );
+  assert.equal(
+    detectConversationalMood({ userText: 'Arre zabardast, I nailed it and got the offer!' }),
+    'excited'
+  );
+  assert.equal(
+    detectConversationalMood({ userText: 'Batao kaise work karta hai yeh B-Tree?' }),
+    'curious'
+  );
+  assert.equal(
+    detectConversationalMood({
+      userText: 'Here is my solution.',
+      replyText: 'Walk me through why you chose that hash function?',
+      taggedMood: 'neutral',
+    }),
+    'curious'
+  );
+  assert.equal(
+    detectConversationalMood({
+      userText: 'Okay',
+      taggedMood: 'playful',
+    }),
+    'playful'
+  );
+});

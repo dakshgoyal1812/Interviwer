@@ -1,10 +1,11 @@
 import type { GoogleGenAI } from '@google/genai';
 import type { InterviewerPersona } from './src/data/seedData.ts';
-import type {
-  DifficultyLevel,
-  GestureTag,
-  InterviewMode,
-  MoodTag,
+import {
+  detectConversationalMood,
+  type DifficultyLevel,
+  type GestureTag,
+  type InterviewMode,
+  type MoodTag,
 } from './src/utils/interviewRules.ts';
 import { extractTagsAndSanitizeForTts } from './src/utils/speechChunker.ts';
 import {
@@ -215,7 +216,8 @@ export interface StreamInterviewTurnParams {
     parsed: any,
     currentDifficulty: DifficultyLevel,
     defaultTopic: string,
-    fallbackNextQuestion: string
+    fallbackNextQuestion: string,
+    candidateAnswer?: string
   ) => any;
   deterministicTurnEvaluation: (params: {
     mode: InterviewMode;
@@ -252,33 +254,20 @@ export async function streamInterviewTurn(params: StreamInterviewTurnParams): Pr
     onToken,
   } = params;
 
+  const recentAsked = Array.isArray(askedQuestions) ? askedQuestions.slice(-4) : [];
   const streamingPrompt = `${persona.systemPrompt}
-Interview Mode: ${mode} (${subTopic})
-Current Difficulty: ${difficulty}
-Candidate Weak Topics from Past Memory: ${weakTopics.join(', ') || 'None recorded yet'}
-Already Asked Questions (DO NOT REPEAT THESE): ${JSON.stringify(askedQuestions)}
+Interview Mode: ${mode} (${subTopic}), Difficulty: ${difficulty}
+Weak Topics: ${weakTopics.slice(0, 3).join(', ') || 'None'}
+Recent Questions (avoid repeating): ${JSON.stringify(recentAsked)}
 
-Output format rules (follow strictly for real-time voice streaming):
-1. First, immediately write ONLY your natural spoken reply (1-2 sentences reacting concisely to the candidate's answer + ONE clear follow-up question).
-   - Start immediately with the spoken words (optional leading [mood:encouraging] or [gesture:nod] directive is allowed).
-   - Do NOT use markdown (**bold**, headings, bullets, backticks) or emojis in the spoken reply.
-   - Whenever you speak Hindi, ALWAYS write Hindi in Devanagari script, NEVER Romanized Hinglish. Technical terms like API, B-Tree, HashMap, React may remain in English letters.
-2. Immediately after your spoken reply finishes, output this exact delimiter on a new line:
+Output format (low-latency voice stream):
+1. Immediately write 1-2 short natural spoken sentences reacting to the answer + ONE clear follow-up question. Optional leading [mood:...] or [gesture:...] tag allowed. No markdown/emojis. Write any Hindi in Devanagari, keeping technical terms in English letters.
+2. Output this exact line next:
 ${STREAM_META_DELIMITER}
-3. Right after ${STREAM_META_DELIMITER}, output ONE valid JSON object with exact keys:
-{
-  "follow_up_question": "<the exact follow-up or next question from your spoken reply>",
-  "mood_tag": "neutral" | "happy" | "serious" | "encouraging" | "thinking" | "concerned" | "surprised",
-  "gesture_tag": "nod" | "head_tilt" | "bow" | "explain" | "none",
-  "score_for_answer": <integer 0-100>,
-  "technical_score": <integer 0-100>,
-  "difficulty_next": "Easy" | "Medium" | "Hard",
-  "topic": "<concise sub-topic>",
-  "strengths": ["..."],
-  "improvements": ["..."]
-}`;
+3. Right after ${STREAM_META_DELIMITER}, output valid compact JSON:
+{"follow_up_question":"...","mood_tag":"neutral|happy|relaxed|excited|playful|curious|encouraging|thinking|concerned|sad|surprised|serious|angry","gesture_tag":"nod|head_tilt|bow|explain|none","score_for_answer":0-100,"technical_score":0-100,"difficulty_next":"Easy|Medium|Hard","topic":"...","strengths":["..."],"improvements":["..."]}`;
 
-  const userContent = `Question Asked: ${currentQuestion}\nCandidate Answer: ${candidateAnswer}`;
+  const userContent = `Question: ${currentQuestion}\nCandidate Answer: ${candidateAnswer}`;
 
   const finalizeStreamedTurn = (rawSpoken: string, rawMeta: string) => {
     const sanitized = extractTagsAndSanitizeForTts(rawSpoken);
@@ -297,6 +286,13 @@ ${STREAM_META_DELIMITER}
     const questionMatch = cleanSpoken.match(/([^.!?।॥]*\?)\s*$/);
     const extractedQuestion = questionMatch?.[1]?.trim();
 
+    const resolvedMood = detectConversationalMood({
+      userText: candidateAnswer,
+      replyText: cleanSpoken || heuristicBaseline.spoken_reply,
+      taggedMood: parsedMeta?.mood_tag || sanitized.moodHint,
+      defaultMood: heuristicBaseline.mood_tag,
+    });
+
     const merged = {
       ...heuristicBaseline,
       ...(parsedMeta || {}),
@@ -305,19 +301,31 @@ ${STREAM_META_DELIMITER}
         (parsedMeta?.follow_up_question && String(parsedMeta.follow_up_question).trim()) ||
         extractedQuestion ||
         heuristicBaseline.follow_up_question,
-      mood_tag: parsedMeta?.mood_tag || sanitized.moodHint || heuristicBaseline.mood_tag,
+      mood_tag: resolvedMood,
       gesture_tag: parsedMeta?.gesture_tag || sanitized.gestureHint || heuristicBaseline.gesture_tag,
     };
 
-    const normalized = normalizeTurnOutput(merged, difficulty, subTopic, fallbackNextQuestion);
+    const normalized = normalizeTurnOutput(
+      merged,
+      difficulty,
+      subTopic,
+      fallbackNextQuestion,
+      candidateAnswer
+    );
     const moodForInstr = normalized.mood_tag as MoodTag;
     const toneInstruction =
-      moodForInstr === 'encouraging' || moodForInstr === 'happy'
+      moodForInstr === 'excited'
+        ? 'bright, energetic, enthusiastic interviewer tone'
+        : moodForInstr === 'encouraging' || moodForInstr === 'happy' || moodForInstr === 'playful'
         ? 'warm, encouraging, conversational interviewer tone'
-        : moodForInstr === 'serious'
+        : moodForInstr === 'serious' || moodForInstr === 'angry'
         ? 'calm, measured, serious technical interviewer tone'
-        : moodForInstr === 'thinking'
+        : moodForInstr === 'concerned' || moodForInstr === 'sad'
+        ? 'gentle, empathetic, supportive interviewer tone'
+        : moodForInstr === 'thinking' || moodForInstr === 'curious'
         ? 'thoughtful, curious, deliberate questioning tone'
+        : moodForInstr === 'relaxed'
+        ? 'calm, warm, relaxed conversational tone'
         : 'clear, steady, professional interviewer tone';
 
     normalized.spoken_sentences = normalizeTaggedSentences(
@@ -328,152 +336,280 @@ ${STREAM_META_DELIMITER}
     return normalized;
   };
 
-  // 1) Try KeyPool OpenAI-compatible SSE stream
-  const triedLlmKeys = new Set<string>();
-  const maxPoolAttempts = Math.min(3, Math.max(1, keyPool.getStatus().configuredKeys));
-  for (let attempt = 0; attempt < maxPoolAttempts; attempt++) {
-    if (signal?.aborted) throw new Error('Stream aborted');
-    const poolKey = keyPool.getNextKey(triedLlmKeys);
-    if (!poolKey) break;
-    triedLlmKeys.add(poolKey);
+  // Helper: single OpenRouter / OpenAI-compatible SSE stream with fast 3.5s TTFB guard
+  const tryOpenRouterStream = async (
+    attemptSig: AbortSignal,
+    emitToken: (d: string) => void
+  ): Promise<any | null> => {
+    const triedLlmKeys = new Set<string>();
+    const maxPoolAttempts = Math.min(3, Math.max(1, keyPool.getStatus().configuredKeys));
+    const isOpenRouter = keyPool.baseUrl.includes('openrouter.ai');
+    for (let attempt = 0; attempt < maxPoolAttempts; attempt++) {
+      if (attemptSig.aborted) return null;
+      const poolKey = keyPool.getNextKey(triedLlmKeys);
+      if (!poolKey) break;
+      triedLlmKeys.add(poolKey);
 
-    let rawSpoken = '';
-    const splitter = new MetaDelimiterStreamSplitter();
+      let rawSpoken = '';
+      const splitter = new MetaDelimiterStreamSplitter();
+      const firstTokenAbort = new AbortController();
+      const firstTokenTimer = setTimeout(() => firstTokenAbort.abort(), 3500);
+      const totalAbort = AbortSignal.timeout(8500);
 
-    try {
-      const timeoutSignal = AbortSignal.timeout(20_000);
-      const combinedSignal = signal
-        ? AbortSignal.any([signal, timeoutSignal])
-        : timeoutSignal;
+      try {
+        const combinedSignal = AbortSignal.any([attemptSig, firstTokenAbort.signal, totalAbort]);
+        const resp = await fetch(`${keyPool.baseUrl.replace(/\/$/, '')}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${poolKey}`,
+          },
+          body: JSON.stringify({
+            model: keyPool.model,
+            ...(isOpenRouter ? { reasoning: { effort: 'low', exclude: true } } : {}),
+            stream: true,
+            max_tokens: 700,
+            temperature: 0.55,
+            messages: [
+              { role: 'system', content: streamingPrompt },
+              { role: 'user', content: userContent },
+            ],
+          }),
+          signal: combinedSignal,
+        });
 
-      const resp = await fetch(`${keyPool.baseUrl.replace(/\/$/, '')}/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${poolKey}`,
-        },
-        body: JSON.stringify({
-          model: keyPool.model,
-          stream: true,
-          messages: [
-            { role: 'system', content: streamingPrompt },
-            { role: 'user', content: userContent },
-          ],
-        }),
-        signal: combinedSignal,
-      });
-
-      if (
-        resp.status === 429 ||
-        resp.status >= 500 ||
-        resp.status === 401 ||
-        resp.status === 402 ||
-        resp.status === 403 ||
-        !resp.ok ||
-        !resp.body
-      ) {
-        keyPool.markRateLimited(poolKey, resp.status === 429 ? 60_000 : 120_000);
-        continue;
-      }
-
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      let sseBuffer = '';
-
-      while (true) {
-        if (signal?.aborted) {
-          await reader.cancel().catch(() => {});
-          throw new Error('Stream aborted');
+        if (
+          resp.status === 429 ||
+          resp.status >= 500 ||
+          resp.status === 401 ||
+          resp.status === 402 ||
+          resp.status === 403 ||
+          !resp.ok ||
+          !resp.body
+        ) {
+          clearTimeout(firstTokenTimer);
+          keyPool.markRateLimited(poolKey, resp.status === 429 ? 60_000 : 120_000);
+          continue;
         }
-        const { done, value } = await reader.read();
-        if (done) break;
-        sseBuffer += decoder.decode(value, { stream: true });
 
-        const lines = sseBuffer.split(/\r?\n/);
-        sseBuffer = lines.pop() ?? '';
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuffer = '';
 
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed.startsWith('data:')) continue;
-          const payload = trimmed.slice(5).trim();
-          if (!payload || payload === '[DONE]') continue;
+        while (true) {
+          if (attemptSig.aborted) {
+            await reader.cancel().catch(() => {});
+            clearTimeout(firstTokenTimer);
+            return null;
+          }
+          const { done, value } = await reader.read();
+          if (done) break;
+          sseBuffer += decoder.decode(value, { stream: true });
 
-          try {
-            const parsed = JSON.parse(payload);
-            const tokenDelta = parsed?.choices?.[0]?.delta?.content;
-            if (typeof tokenDelta === 'string' && tokenDelta.length > 0) {
+          const lines = sseBuffer.split(/\r?\n/);
+          sseBuffer = lines.pop() ?? '';
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed.startsWith('data:')) continue;
+            const payload = trimmed.slice(5).trim();
+            if (!payload || payload === '[DONE]') continue;
+
+            try {
+              const parsed = JSON.parse(payload);
+              const tokenDelta = parsed?.choices?.[0]?.delta?.content;
+              if (typeof tokenDelta === 'string' && tokenDelta.length > 0) {
+                clearTimeout(firstTokenTimer);
+                const spokenDelta = splitter.push(tokenDelta);
+                if (spokenDelta) {
+                  rawSpoken += spokenDelta;
+                  emitToken(spokenDelta);
+                }
+              }
+            } catch {
+              /* ignore malformed partial keepalive line */
+            }
+          }
+        }
+
+        clearTimeout(firstTokenTimer);
+        const tail = splitter.finish();
+        if (tail.remainingSpoken) {
+          rawSpoken += tail.remainingSpoken;
+          emitToken(tail.remainingSpoken);
+        }
+
+        if (rawSpoken.trim().length > 0) {
+          return finalizeStreamedTurn(rawSpoken, tail.metaRaw);
+        }
+        keyPool.markRateLimited(poolKey, 20_000);
+      } catch (err) {
+        clearTimeout(firstTokenTimer);
+        if (attemptSig.aborted) return null;
+        if (rawSpoken.trim().length === 0) {
+          keyPool.markRateLimited(poolKey, 20_000);
+          continue;
+        }
+        const tail = splitter.finish();
+        return finalizeStreamedTurn(rawSpoken + tail.remainingSpoken, tail.metaRaw);
+      }
+    }
+    return null;
+  };
+
+  // Helper: Gemini v1beta stream preferring gemini-3-flash-preview across newer keys, fallback gemini-2.5-flash
+  const tryGeminiStream = async (
+    attemptSig: AbortSignal,
+    emitToken: (d: string) => void
+  ): Promise<any | null> => {
+    const geminiModels = ['gemini-3-flash-preview', 'gemini-2.5-flash'];
+    const triedClients = new Set<object>();
+    for (let keyAttempt = 0; keyAttempt < 2; keyAttempt++) {
+      if (attemptSig.aborted) return null;
+      const ai = getGeminiClient();
+      if (!ai || triedClients.has(ai)) break;
+      triedClients.add(ai);
+
+      for (const model of geminiModels) {
+        if (attemptSig.aborted) return null;
+        let rawSpoken = '';
+        const splitter = new MetaDelimiterStreamSplitter();
+        try {
+          const streamResp = await ai.models.generateContentStream({
+            model,
+            contents: userContent,
+            config: {
+              systemInstruction: streamingPrompt,
+              maxOutputTokens: 700,
+              temperature: 0.55,
+              thinkingConfig: { thinkingBudget: 0 },
+            },
+          });
+
+          for await (const chunk of streamResp) {
+            if (attemptSig.aborted) return null;
+            const tokenDelta = chunk.text ?? '';
+            if (tokenDelta) {
               const spokenDelta = splitter.push(tokenDelta);
               if (spokenDelta) {
                 rawSpoken += spokenDelta;
-                onToken(spokenDelta);
+                emitToken(spokenDelta);
               }
             }
-          } catch {
-            /* ignore malformed partial keepalive line */
           }
+
+          const tail = splitter.finish();
+          if (tail.remainingSpoken) {
+            rawSpoken += tail.remainingSpoken;
+            emitToken(tail.remainingSpoken);
+          }
+          if (rawSpoken.trim().length > 0) {
+            return finalizeStreamedTurn(rawSpoken, tail.metaRaw);
+          }
+        } catch (err) {
+          if (attemptSig.aborted) return null;
+          if (rawSpoken.trim().length > 0) {
+            const tail = splitter.finish();
+            return finalizeStreamedTurn(rawSpoken + tail.remainingSpoken, tail.metaRaw);
+          }
+          console.warn(
+            `Gemini streaming fallback (${model}) triggered:`,
+            err instanceof Error ? err.message : err
+          );
         }
       }
-
-      const tail = splitter.finish();
-      if (tail.remainingSpoken) {
-        rawSpoken += tail.remainingSpoken;
-        onToken(tail.remainingSpoken);
-      }
-
-      if (rawSpoken.trim().length > 0) {
-        return finalizeStreamedTurn(rawSpoken, tail.metaRaw);
-      }
-      // Empty response -> mark rate-limited / retry next key
-      keyPool.markRateLimited(poolKey, 20_000);
-    } catch (err) {
-      if (signal?.aborted) throw err;
-      // Only fall back to another key if zero spoken tokens were sent to client yet
-      if (rawSpoken.trim().length === 0) {
-        keyPool.markRateLimited(poolKey, 20_000);
-        continue;
-      }
-      const tail = splitter.finish();
-      return finalizeStreamedTurn(rawSpoken + tail.remainingSpoken, tail.metaRaw);
     }
-  }
+    return null;
+  };
 
-  // 2) Try Gemini SDK stream (`gemini-2.5-flash`)
-  const ai = getGeminiClient();
-  if (ai && !signal?.aborted) {
-    let rawSpoken = '';
-    const splitter = new MetaDelimiterStreamSplitter();
-    try {
-      const streamResp = await ai.models.generateContentStream({
-        model: 'gemini-2.5-flash',
-        contents: userContent,
-        config: { systemInstruction: streamingPrompt },
+  // Hedged low-latency orchestration:
+  // Start OpenRouter (fast model with excluded low reasoning); if no first spoken token within 2000ms (or on failure),
+  // launch Gemini (gemini-3-flash-preview -> gemini-2.5-flash, thinkingBudget=0) in parallel. First to emit spoken text wins.
+  const hasOr = keyPool.getStatus().configuredKeys > 0;
+  const hasGemini = Boolean(getGeminiClient());
+
+  if (hasOr && hasGemini && !signal?.aborted) {
+    const orCtrl = new AbortController();
+    const gemCtrl = new AbortController();
+    const linkParentAbort = () => {
+      orCtrl.abort();
+      gemCtrl.abort();
+    };
+    signal?.addEventListener('abort', linkParentAbort, { once: true });
+
+    let winner: 'or' | 'gem' | null = null;
+    let hedgeTimer: ReturnType<typeof setTimeout> | null = null;
+    let startGeminiNow!: () => void;
+
+    const orPromise = (async () => {
+      const res = await tryOpenRouterStream(orCtrl.signal, (d) => {
+        if (!winner) {
+          winner = 'or';
+          if (hedgeTimer) clearTimeout(hedgeTimer);
+          gemCtrl.abort();
+        }
+        if (winner === 'or') onToken(d);
       });
+      if (!res && !winner) {
+        if (hedgeTimer) clearTimeout(hedgeTimer);
+        startGeminiNow();
+      }
+      return res;
+    })();
 
-      for await (const chunk of streamResp) {
-        if (signal?.aborted) throw new Error('Stream aborted');
-        const tokenDelta = chunk.text ?? '';
-        if (tokenDelta) {
-          const spokenDelta = splitter.push(tokenDelta);
-          if (spokenDelta) {
-            rawSpoken += spokenDelta;
-            onToken(spokenDelta);
-          }
+    const gemTriggerPromise = new Promise<any | null>((resolve) => {
+      let started = false;
+      startGeminiNow = () => {
+        if (started || winner === 'or' || signal?.aborted) {
+          resolve(null);
+          return;
         }
-      }
+        started = true;
+        tryGeminiStream(gemCtrl.signal, (d) => {
+          if (!winner) {
+            winner = 'gem';
+            orCtrl.abort();
+          }
+          if (winner === 'gem') onToken(d);
+        }).then(resolve, () => resolve(null));
+      };
+      hedgeTimer = setTimeout(startGeminiNow, 2000);
+    });
 
-      const tail = splitter.finish();
-      if (tail.remainingSpoken) {
-        rawSpoken += tail.remainingSpoken;
-        onToken(tail.remainingSpoken);
-      }
-      if (rawSpoken.trim().length > 0) {
-        return finalizeStreamedTurn(rawSpoken, tail.metaRaw);
-      }
+    try {
+      const [orRes, gemRes] = await Promise.all([orPromise, gemTriggerPromise]);
+      if (hedgeTimer) clearTimeout(hedgeTimer);
+      signal?.removeEventListener('abort', linkParentAbort);
+      if (signal?.aborted) throw new Error('Stream aborted');
+      if (winner === 'or' && orRes) return orRes;
+      if (winner === 'gem' && gemRes) return gemRes;
+      if (orRes) return orRes;
+      if (gemRes) return gemRes;
     } catch (err) {
+      if (hedgeTimer) clearTimeout(hedgeTimer);
+      signal?.removeEventListener('abort', linkParentAbort);
       if (signal?.aborted) throw err;
-      console.warn('Gemini streaming turn fallback triggered:', err);
+    }
+  } else {
+    // Single-provider fast path
+    const localCtrl = new AbortController();
+    const onParent = () => localCtrl.abort();
+    signal?.addEventListener('abort', onParent, { once: true });
+    try {
+      if (hasOr) {
+        const orRes = await tryOpenRouterStream(localCtrl.signal, onToken);
+        if (orRes) return orRes;
+      }
+      if (hasGemini && !signal?.aborted) {
+        const gemRes = await tryGeminiStream(localCtrl.signal, onToken);
+        if (gemRes) return gemRes;
+      }
+    } finally {
+      signal?.removeEventListener('abort', onParent);
     }
   }
+
+  if (signal?.aborted) throw new Error('Stream aborted');
 
   // 3) Deterministic fast token-stream fallback (always responsive)
   const fallback = deterministicTurnEvaluation({

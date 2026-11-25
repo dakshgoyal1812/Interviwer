@@ -1229,6 +1229,10 @@ export function createTtsOrchestrator(options: CreateTtsProvidersOptions = {}): 
     return getVoicePreset(chosenPresetId).voices[providerId][lang];
   };
 
+  // Lightweight bounded RAM LRU + in-flight dedup for instant repeat-question & hot-phrase playback
+  const audioCache = new Map<string, TtsAudioResult>();
+  const inFlightTts = new Map<string, Promise<TtsAudioResult | null>>();
+
   const synthesizeSingle = async (
     text: string,
     lang: TtsLang,
@@ -1243,21 +1247,46 @@ export function createTtsOrchestrator(options: CreateTtsProvidersOptions = {}): 
     const presetId = isPreset ? presetOrVoice : undefined;
     const directVoice = explicitVoice || (!isPreset ? presetOrVoice : undefined);
 
-    for (const providerId of providerOrder) {
-      const provider = registry[providerId];
-      if (!provider || !provider.isConfigured()) continue;
-
-      const voiceForProvider = resolveVoiceForProvider(
-        providerId,
-        lang,
-        presetId,
-        directVoice
-      );
-      const result = await provider.synthesize(cleaned, lang, voiceForProvider, instructions);
-      if (result) return result;
+    const cacheKey = `${providerOrder.join(',')}|${lang}|${presetId || directVoice || 'default'}|${cleaned}`;
+    const cached = audioCache.get(cacheKey);
+    if (cached) {
+      audioCache.delete(cacheKey);
+      audioCache.set(cacheKey, cached);
+      return cached;
     }
+    const existing = inFlightTts.get(cacheKey);
+    if (existing) return existing;
 
-    return null;
+    const work = (async (): Promise<TtsAudioResult | null> => {
+      for (const providerId of providerOrder) {
+        const provider = registry[providerId];
+        if (!provider || !provider.isConfigured()) continue;
+
+        const voiceForProvider = resolveVoiceForProvider(
+          providerId,
+          lang,
+          presetId,
+          directVoice
+        );
+        const result = await provider.synthesize(cleaned, lang, voiceForProvider, instructions);
+        if (result) {
+          audioCache.set(cacheKey, result);
+          if (audioCache.size > 64) {
+            const oldestKey = audioCache.keys().next().value;
+            if (oldestKey) audioCache.delete(oldestKey);
+          }
+          return result;
+        }
+      }
+      return null;
+    })();
+
+    inFlightTts.set(cacheKey, work);
+    try {
+      return await work;
+    } finally {
+      inFlightTts.delete(cacheKey);
+    }
   };
 
   return {

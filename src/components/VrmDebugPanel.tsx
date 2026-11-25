@@ -266,6 +266,18 @@ export const VrmDebugPanel: React.FC<VrmDebugPanelProps> = ({
                 LookAt: Y:{telemetry.lookAtDeg.yaw.toFixed(2)}° P:
                 {telemetry.lookAtDeg.pitch.toFixed(2)}° · Event:{telemetry.activeEvent}
               </div>
+              {telemetry.vowels && (
+                <div>
+                  Mouth: A:{telemetry.vowels.aa.toFixed(2)} I:{telemetry.vowels.ih.toFixed(2)} U:
+                  {telemetry.vowels.ou.toFixed(2)} E:{telemetry.vowels.ee.toFixed(2)} O:
+                  {telemetry.vowels.oh.toFixed(2)}
+                </div>
+              )}
+              {telemetry.moodTag && (
+                <div>
+                  Mood: {telemetry.moodTag} · State: {telemetry.interviewerState || 'Idle'}
+                </div>
+              )}
             </div>
           )}
         </div>

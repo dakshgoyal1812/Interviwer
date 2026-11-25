@@ -21,6 +21,8 @@ interface WebcamPresentationPanelProps {
   onGrantConsent: () => void;
   onToggleCamera: () => void;
   onMetricsUpdate: (result: ObservablePresentationResult) => void;
+  onStreamChange?: (stream: MediaStream | null) => void;
+  onCameraError?: (msg: string | null) => void;
 }
 
 const MP_BASE = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
@@ -48,7 +50,17 @@ export const WebcamPresentationPanel: React.FC<WebcamPresentationPanelProps> = (
   onGrantConsent,
   onToggleCamera,
   onMetricsUpdate,
+  onStreamChange,
+  onCameraError,
 }) => {
+  const onStreamChangeRef = useRef(onStreamChange);
+  const onCameraErrorRef = useRef(onCameraError);
+  useEffect(() => {
+    onStreamChangeRef.current = onStreamChange;
+  }, [onStreamChange]);
+  useEffect(() => {
+    onCameraErrorRef.current = onCameraError;
+  }, [onCameraError]);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -175,8 +187,13 @@ export const WebcamPresentationPanel: React.FC<WebcamPresentationPanelProps> = (
     }
 
     async function startWebcam() {
-      if (!consentGranted || !cameraEnabled) return;
+      if (!consentGranted || !cameraEnabled) {
+        onStreamChangeRef.current?.(null);
+        onCameraErrorRef.current?.(null);
+        return;
+      }
       setCameraError(null);
+      onCameraErrorRef.current?.(null);
       try {
         if (!navigator.mediaDevices?.getUserMedia) {
           throw new Error('Webcam API unavailable in this browser context.');
@@ -185,6 +202,11 @@ export const WebcamPresentationPanel: React.FC<WebcamPresentationPanelProps> = (
           video: { width: 320, height: 200, facingMode: 'user' },
           audio: false,
         });
+        if (disposed) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        onStreamChangeRef.current?.(stream);
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play().catch(() => {});
@@ -304,9 +326,11 @@ export const WebcamPresentationPanel: React.FC<WebcamPresentationPanelProps> = (
 
         rafId = requestAnimationFrame(loop);
       } catch {
-        setCameraError(
-          'Camera stream unavailable or permission declined. Using calibrated presentation baseline.'
-        );
+        const errMsg =
+          'Camera stream unavailable or permission declined. Using calibrated presentation baseline.';
+        onStreamChangeRef.current?.(null);
+        onCameraErrorRef.current?.(errMsg);
+        setCameraError(errMsg);
       }
     }
 
@@ -316,6 +340,7 @@ export const WebcamPresentationPanel: React.FC<WebcamPresentationPanelProps> = (
       disposed = true;
       cancelAnimationFrame(rafId);
       if (intervalId) clearInterval(intervalId);
+      onStreamChangeRef.current?.(null);
       if (stream) stream.getTracks().forEach((t) => t.stop());
       setMpStatus('idle');
     };

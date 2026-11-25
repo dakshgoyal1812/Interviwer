@@ -52,6 +52,7 @@ export interface VrmMouthMapping {
     ee: string;
     oh: string;
   };
+  resolvedNames?: Record<string, string | null>;
   customMorphs?: Record<string, { mesh: THREE.Mesh; name: string }>;
 }
 
@@ -75,14 +76,14 @@ export const DEFAULT_VRM_MOTION_CONFIG: VrmMotionConfig = {
     eventGestures: true,
     lookAt: true,
   },
-  idleHeadAmplitudeDeg: 0.25,
+  idleHeadAmplitudeDeg: 0,
   idleHeadFreqHz: 0.15,
   headSlerpSpeed: 5.0,
   lookAtDeadzoneDeg: 2.0,
   lookAtMaxYawDeg: 15.0,
   lookAtMaxPitchDeg: 8.0,
   lookAtSmoothing: 5.0,
-  breathingAmplitudeDeg: 0.3,
+  breathingAmplitudeDeg: 0.22,
 };
 
 export interface VrmVowelWeights {
@@ -101,15 +102,20 @@ export interface ExpressionTargets {
   ee?: number;
   oh?: number;
   happy?: number;
+  relaxed?: number;
   neutral?: number;
   thinking?: number;
   concerned?: number;
   surprised?: number;
   serious?: number;
+  sad?: number;
+  angry?: number;
   [key: string]: number | undefined;
 }
 
 export type VrmExpressionTargets = ExpressionTargets;
+
+export type TouchReactionType = 'headPat' | 'shoulderTap';
 
 export interface VrmMotionTelemetry {
   pipelineOrder: VrmPipelineStage[];
@@ -123,6 +129,7 @@ export interface VrmMotionTelemetry {
   eventProgress: number;
   boneOwnership: Partial<Record<VRMHumanBoneName, BoneOwnerLayer>>;
   vowels?: VrmVowelWeights;
+  voiceEnergy?: number;
   blinkValue?: number;
   emotionWeights?: {
     happy: number;
@@ -131,8 +138,18 @@ export interface VrmMotionTelemetry {
     concerned: number;
     surprised: number;
     serious: number;
+    relaxed?: number;
+  };
+  vrmPresets?: {
+    happy: number;
+    relaxed: number;
+    sad: number;
+    angry: number;
+    surprised: number;
+    neutral: number;
   };
   interviewerState?: InterviewerState;
+  moodTag?: MoodTag;
 }
 
 export function clampIdleHeadParams(
@@ -175,7 +192,7 @@ const GESTURE_DURATIONS: Record<GestureTag, number> = {
   none: 0,
   nod: 0.95,
   head_tilt: 1.45,
-  bow: 1.4,
+  bow: 1.8,
   explain: 0.9,
 };
 
@@ -204,7 +221,7 @@ export function evaluateEventGestureOffsets(
     return { pitchRad: -0.02 * bell, yawRad: 0, rollRad: 0.11 * bell, done };
   }
   if (eventType === 'bow') {
-    return { pitchRad: 0.16 * bell, yawRad: 0, rollRad: 0, done };
+    return { pitchRad: 0.22 * bell, yawRad: 0, rollRad: 0, done };
   }
   if (eventType === 'explain') {
     return { pitchRad: 0.055 * bell, yawRad: 0.03 * Math.sin(2 * Math.PI * u) * bell, rollRad: 0, done };
@@ -239,6 +256,86 @@ export function filterClipByBoneOwnership(
   return new THREE.AnimationClip(clip.name, clip.duration, keptTracks);
 }
 
+// ============================================================================
+// MODEL-INDEPENDENT WORLD-ALIGNED ARM REST POSE (Ported from Waguri AvatarCanvas)
+// Aligns upper/lower arms by world direction so VRM 0.x & 1.0 rigs both rest
+// naturally instead of twisting or raising arms.
+// ============================================================================
+const ARM_REST_TARGETS = {
+  left: {
+    upper: new THREE.Vector3(0.28, -0.95, 0.08).normalize(),
+    lower: new THREE.Vector3(0.20, -0.90, 0.32).normalize(),
+  },
+  right: {
+    upper: new THREE.Vector3(-0.28, -0.95, 0.08).normalize(),
+    lower: new THREE.Vector3(-0.20, -0.90, 0.32).normalize(),
+  },
+};
+
+function computeWorldAlignedArmQuats(vrm: VRM): {
+  leftUpper?: THREE.Quaternion;
+  rightUpper?: THREE.Quaternion;
+  leftLower?: THREE.Quaternion;
+  rightLower?: THREE.Quaternion;
+} {
+  const humanoid = vrm.humanoid;
+  if (!humanoid) return {};
+
+  const alignDelta = (bone: THREE.Object3D, child: THREE.Object3D, targetDir: THREE.Vector3) => {
+    child.updateWorldMatrix(true, false);
+    const from = new THREE.Vector3().setFromMatrixPosition(bone.matrixWorld);
+    const to = new THREE.Vector3().setFromMatrixPosition(child.matrixWorld);
+    const bindDir = to.sub(from);
+    if (bindDir.lengthSq() < 1e-6) return new THREE.Quaternion();
+    bindDir.normalize();
+    const worldQuat = new THREE.Quaternion();
+    bone.getWorldQuaternion(worldQuat);
+    const rot = new THREE.Quaternion().setFromUnitVectors(bindDir, targetDir);
+    return worldQuat.clone().invert().multiply(rot).multiply(worldQuat);
+  };
+
+  const out: {
+    leftUpper?: THREE.Quaternion;
+    rightUpper?: THREE.Quaternion;
+    leftLower?: THREE.Quaternion;
+    rightLower?: THREE.Quaternion;
+  } = {};
+
+  vrm.scene.updateMatrixWorld(true);
+
+  for (const side of ['left', 'right'] as const) {
+    const upper = humanoid.getNormalizedBoneNode(`${side}UpperArm` as VRMHumanBoneName);
+    const lower = humanoid.getNormalizedBoneNode(`${side}LowerArm` as VRMHumanBoneName);
+    const hand = humanoid.getNormalizedBoneNode(`${side}Hand` as VRMHumanBoneName);
+    if (!upper || !lower || !hand) continue;
+
+    // Reset to bind orientation before measuring bind direction
+    const prevUpper = upper.quaternion.clone();
+    const prevLower = lower.quaternion.clone();
+    upper.quaternion.identity();
+    lower.quaternion.identity();
+    upper.updateWorldMatrix(true, true);
+
+    const dUpper = alignDelta(upper, lower, ARM_REST_TARGETS[side].upper);
+    upper.quaternion.copy(dUpper);
+    upper.updateWorldMatrix(true, true);
+
+    const dLower = alignDelta(lower, hand, ARM_REST_TARGETS[side].lower);
+    upper.quaternion.copy(prevUpper);
+    lower.quaternion.copy(prevLower);
+
+    if (side === 'left') {
+      out.leftUpper = dUpper;
+      out.leftLower = dLower;
+    } else {
+      out.rightUpper = dUpper;
+      out.rightLower = dLower;
+    }
+  }
+
+  return out;
+}
+
 /**
  * Creates a calm seated desk posture AnimationClip owned exclusively by `mixer`
  * (arms only — never touches spine, neck, head, or eyes).
@@ -248,16 +345,19 @@ export function createSeatedIdleClip(vrm: VRM): THREE.AnimationClip | null {
   const euler = new THREE.Euler();
   const q0 = new THREE.Quaternion();
   const q1 = new THREE.Quaternion();
+  const deltaQ = new THREE.Quaternion();
+  const aligned = computeWorldAlignedArmQuats(vrm);
 
   const armSpecs: Array<{
     bone: VRMHumanBoneName;
-    base: [number, number, number];
+    alignedQuat?: THREE.Quaternion;
+    fallbackBase: [number, number, number];
     microZ: number;
   }> = [
-    { bone: 'leftUpperArm', base: [0, 0, -1.15], microZ: 0.008 },
-    { bone: 'rightUpperArm', base: [0, 0, 1.15], microZ: -0.008 },
-    { bone: 'leftLowerArm', base: [0, -0.25, 0], microZ: 0.005 },
-    { bone: 'rightLowerArm', base: [0, 0.25, 0], microZ: -0.005 },
+    { bone: 'leftUpperArm', alignedQuat: aligned.leftUpper, fallbackBase: [0, 0, -1.15], microZ: 0.012 },
+    { bone: 'rightUpperArm', alignedQuat: aligned.rightUpper, fallbackBase: [0, 0, 1.15], microZ: -0.012 },
+    { bone: 'leftLowerArm', alignedQuat: aligned.leftLower, fallbackBase: [0, -0.25, 0], microZ: 0.006 },
+    { bone: 'rightLowerArm', alignedQuat: aligned.rightLower, fallbackBase: [0, 0.25, 0], microZ: -0.006 },
   ];
 
   const duration = 8.0;
@@ -265,10 +365,17 @@ export function createSeatedIdleClip(vrm: VRM): THREE.AnimationClip | null {
     const node = vrm.humanoid?.getNormalizedBoneNode(spec.bone);
     if (!node || !node.name) continue;
 
-    euler.set(spec.base[0], spec.base[1], spec.base[2]);
-    q0.setFromEuler(euler);
-    euler.set(spec.base[0], spec.base[1], spec.base[2] + spec.microZ);
-    q1.setFromEuler(euler);
+    if (spec.alignedQuat) {
+      q0.copy(spec.alignedQuat);
+      euler.set(0, 0, spec.microZ);
+      deltaQ.setFromEuler(euler);
+      q1.copy(q0).multiply(deltaQ);
+    } else {
+      euler.set(spec.fallbackBase[0], spec.fallbackBase[1], spec.fallbackBase[2]);
+      q0.setFromEuler(euler);
+      euler.set(spec.fallbackBase[0], spec.fallbackBase[1], spec.fallbackBase[2] + spec.microZ);
+      q1.setFromEuler(euler);
+    }
 
     tracks.push(
       new THREE.QuaternionKeyframeTrack(
@@ -290,43 +397,94 @@ export function createSeatedIdleClip(vrm: VRM): THREE.AnimationClip | null {
 
 /**
  * Applies the seated rest pose to arm bones immediately so toggling the mixer layer
- * off never snaps arms back into a T-pose.
+ * off never snaps arms back into a T-pose. Uses world-aligned bone directions for VRM 0.x & 1.0.
  */
 export function applySeatedArmRestPose(vrm: VRM): void {
   const leftArm = vrm.humanoid?.getNormalizedBoneNode('leftUpperArm');
   const rightArm = vrm.humanoid?.getNormalizedBoneNode('rightUpperArm');
   const leftElbow = vrm.humanoid?.getNormalizedBoneNode('leftLowerArm');
   const rightElbow = vrm.humanoid?.getNormalizedBoneNode('rightLowerArm');
-  if (leftArm) leftArm.rotation.set(0, 0, -1.15);
-  if (rightArm) rightArm.rotation.set(0, 0, 1.15);
-  if (leftElbow) leftElbow.rotation.set(0, -0.25, 0);
-  if (rightElbow) rightElbow.rotation.set(0, 0.25, 0);
+
+  const aligned = computeWorldAlignedArmQuats(vrm);
+  if (leftArm) {
+    if (aligned.leftUpper) leftArm.quaternion.copy(aligned.leftUpper);
+    else leftArm.rotation.set(0, 0, -1.15);
+  }
+  if (rightArm) {
+    if (aligned.rightUpper) rightArm.quaternion.copy(aligned.rightUpper);
+    else rightArm.rotation.set(0, 0, 1.15);
+  }
+  if (leftElbow) {
+    if (aligned.leftLower) leftElbow.quaternion.copy(aligned.leftLower);
+    else leftElbow.rotation.set(0, -0.25, 0);
+  }
+  if (rightElbow) {
+    if (aligned.rightLower) rightElbow.quaternion.copy(aligned.rightLower);
+    else rightElbow.rotation.set(0, 0.25, 0);
+  }
+
+  // Gentle natural hand/finger curl matching Waguri's relaxed posture
+  const leftHand = vrm.humanoid?.getNormalizedBoneNode('leftHand');
+  const rightHand = vrm.humanoid?.getNormalizedBoneNode('rightHand');
+  if (leftHand) leftHand.rotation.set(0.06, 0.08, -0.04);
+  if (rightHand) rightHand.rotation.set(0.06, -0.08, 0.04);
+
+  const fingerBones: VRMHumanBoneName[] = [
+    'leftIndexProximal', 'leftMiddleProximal', 'leftRingProximal', 'leftLittleProximal',
+    'rightIndexProximal', 'rightMiddleProximal', 'rightRingProximal', 'rightLittleProximal',
+  ];
+  for (const fb of fingerBones) {
+    const fNode = vrm.humanoid?.getNormalizedBoneNode(fb);
+    if (fNode) fNode.rotation.z = fb.startsWith('left') ? 0.2 : -0.2;
+  }
 }
 
 // ============================================================================
-// LIP-SYNC: AnalyserNode -> VRM Mouth Shapes (aa, ih, ou, ee, oh)
-// Audio-driven speech band RMS (~85 Hz to 4 kHz), noise gate 0.05,
-// fast open (~0.5) / slower close (~0.25) lerp smoothing, full closure on silence.
+// LIP-SYNC: wLipSync-style Formant Competition (Waguri Architecture)
+// Dominant vowel (aa / ih / ou / ee / oh) wins via F1xF2 formant product with
+// hysteresis so VRoid Fcl_MTH_* morph targets never stack & distort the mouth.
 // ============================================================================
 export interface LipSyncConfig {
   noiseGate: number;       // default 0.05
-  maxOpenLimit: number;    // default 0.70
-  attackSmoothing: number; // fast open ~0.5
-  releaseSmoothing: number;// slower close ~0.25
+  maxOpenLimit: number;    // default 0.65 (natural opening without overstretching)
+  attackSmoothing: number; // default 24.0
+  releaseSmoothing: number;// default 14.0
 }
+
+const VOWEL_FORMANTS: ReadonlyArray<{
+  id: keyof VrmVowelWeights;
+  f1: number;
+  f2: number;
+}> = [
+  { id: 'aa', f1: 800, f2: 1200 },
+  { id: 'ee', f1: 500, f2: 2000 },
+  { id: 'ih', f1: 320, f2: 2300 },
+  { id: 'oh', f1: 500, f2: 850 },
+  { id: 'ou', f1: 320, f2: 900 },
+];
 
 export class VrmLipSyncProcessor {
   private currentVowels: VrmVowelWeights = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
   private smoothedMouth = 0;
+  private voiceEnergy = 0;
+  private winningVowel: keyof VrmVowelWeights = 'aa';
   private config: LipSyncConfig;
 
   constructor(config?: Partial<LipSyncConfig>) {
     this.config = {
       noiseGate: config?.noiseGate ?? 0.05,
-      maxOpenLimit: config?.maxOpenLimit ?? 0.85,
-      attackSmoothing: config?.attackSmoothing ?? 0.5,
-      releaseSmoothing: config?.releaseSmoothing ?? 0.25,
+      maxOpenLimit: config?.maxOpenLimit ?? 0.65,
+      attackSmoothing: config?.attackSmoothing ?? 24.0,
+      releaseSmoothing: config?.releaseSmoothing ?? 14.0,
     };
+  }
+
+  private toContinuousRate(param: number): number {
+    if (!Number.isFinite(param) || param <= 0) return 16;
+    if (param <= 1) {
+      return -Math.log(Math.max(0.01, 1 - Math.min(0.99, param))) * 60;
+    }
+    return param;
   }
 
   public update(params: {
@@ -336,78 +494,183 @@ export class VrmLipSyncProcessor {
     isSpeaking?: boolean;
     sampleRate?: number;
   }): VrmVowelWeights {
-    const { volume, freqData, isSpeaking = true, sampleRate = 44100 } = params;
-    const { noiseGate, maxOpenLimit } = this.config;
+    const {
+      volume,
+      freqData,
+      delta = 1 / 60,
+      isSpeaking = true,
+      sampleRate = 44100,
+    } = params;
+    const { noiseGate, maxOpenLimit, attackSmoothing, releaseSmoothing } = this.config;
+    const safeDelta = THREE.MathUtils.clamp(Number.isFinite(delta) ? delta : 1 / 60, 1 / 240, 0.1);
 
-    // 1. Calculate speech band RMS volume (~85 Hz to 4 kHz) if frequency spectrum is provided
-    let rawVol = volume;
-    let lowRatio = 0.33;
-    let highRatio = 0.33;
+    // 1. Speech band RMS (~85 Hz to 4 kHz) using actual FFT bin resolution
+    let rawVol = Number.isFinite(volume) ? Math.max(0, volume) : 0;
+    const vowelScores: Record<keyof VrmVowelWeights, number> = {
+      aa: 0,
+      ih: 0,
+      ou: 0,
+      ee: 0,
+      oh: 0,
+    };
+    const spectrum = freqData && freqData.length >= 16 ? freqData : null;
+    const binWidth = spectrum ? sampleRate / Math.max(2, spectrum.length * 2) : 0;
 
-    if (freqData && freqData.length >= 16) {
-      const binWidth = sampleRate / 256;
+    if (spectrum) {
       const startBin = Math.max(1, Math.floor(85 / binWidth));
-      const endBin = Math.min(freqData.length - 1, Math.ceil(4000 / binWidth));
+      const endBin = Math.min(spectrum.length - 1, Math.ceil(4000 / binWidth));
 
       let sumSq = 0;
       let count = 0;
-      let lowEnergy = 0;
-      let midEnergy = 0;
-      let highEnergy = 0;
-
-      const midStart = Math.max(startBin + 3, Math.floor(700 / binWidth));
-      const highStart = Math.max(midStart + 3, Math.floor(1800 / binWidth));
-
       for (let i = startBin; i <= endBin; i++) {
-        const norm = (freqData[i] || 0) / 255.0;
+        const norm = (spectrum[i] || 0) / 255.0;
         sumSq += norm * norm;
         count++;
-
-        if (i < midStart) {
-          lowEnergy += freqData[i] || 0;
-        } else if (i < highStart) {
-          midEnergy += freqData[i] || 0;
-        } else {
-          highEnergy += freqData[i] || 0;
-        }
       }
 
       const rms = count > 0 ? Math.sqrt(sumSq / count) : 0;
-      rawVol = Math.max(volume, rms);
+      const scaledRms = rms <= 0.055 ? 0 : Math.min(1.0, (rms - 0.055) * 1.48);
+      rawVol = Math.max(rawVol, scaledRms);
 
-      const totalEnergy = lowEnergy + midEnergy + highEnergy;
-      if (totalEnergy > 0) {
-        lowRatio = lowEnergy / totalEnergy;
-        highRatio = highEnergy / totalEnergy;
+      const band = (center: number, width: number): number => {
+        const loHz = center - width;
+        const hiHz = center + width;
+        const lo = Math.max(1, Math.floor(loHz / binWidth));
+        const hi = Math.min(spectrum.length - 1, Math.ceil(hiHz / binWidth));
+        let weightedSum = 0;
+        let weightTotal = 0;
+        for (let i = lo; i <= hi; i++) {
+          const freq = i * binWidth;
+          const dist = Math.abs(freq - center);
+          const w = Math.max(0.05, 1 - dist / Math.max(width, binWidth));
+          // Compensate vocal tract -6 dB/oct rolloff so high F2 formants (aa/ee/ih) compete fairly
+          const tiltGain = Math.min(2.2, 1 + Math.max(0, (freq - 650) / 1150));
+          weightedSum += ((spectrum[i] || 0) / 255) * tiltGain * w;
+          weightTotal += w;
+        }
+        return weightTotal > 0 ? weightedSum / weightTotal : 0;
+      };
+
+      for (const item of VOWEL_FORMANTS) {
+        vowelScores[item.id] = band(item.f1, 135) * band(item.f2, 220);
       }
     }
 
-    // 2. Apply noise gate (ignore below 0.05) and small gain
-    let target = 0;
+    // 2. Apply noise gate (0.05) and responsive gain
+    let targetLevel = 0;
     if (isSpeaking && rawVol > noiseGate) {
-      target = Math.min(1.0, ((rawVol - noiseGate) / (1.0 - noiseGate)) * 1.3);
+      targetLevel = Math.min(1.0, ((rawVol - noiseGate) / (1.0 - noiseGate)) * 1.25);
     }
 
-    // 3. Smooth the mouth value: lerp toward target (fast open ~0.5, slower close ~0.25)
-    const lerpFactor = target > this.smoothedMouth ? 0.5 : 0.25;
-    this.smoothedMouth += (target - this.smoothedMouth) * lerpFactor;
-    if (this.smoothedMouth < 0.005) {
+    // 3. Time-independent mouth level & asymmetric voice-energy envelope (Waguri aliveness)
+    const attackRate = this.toContinuousRate(attackSmoothing);
+    const releaseRate = this.toContinuousRate(releaseSmoothing);
+    const effectiveReleaseRate = targetLevel === 0 ? Math.max(releaseRate * 1.75, 22) : releaseRate;
+    const mouthRate = targetLevel > this.smoothedMouth ? attackRate : effectiveReleaseRate;
+    const mouthAlpha = 1 - Math.exp(-mouthRate * safeDelta);
+    this.smoothedMouth += (targetLevel - this.smoothedMouth) * mouthAlpha;
+    if (this.smoothedMouth < 0.005 && targetLevel === 0) {
       this.smoothedMouth = 0;
     }
 
-    // 4. Map to visemes: always drive 'aa' with smoothed volume (max ~0.7), optionally blend oh/ee/ou
-    if (this.smoothedMouth <= 0) {
-      this.currentVowels.aa = 0;
-      this.currentVowels.ih = 0;
-      this.currentVowels.ou = 0;
-      this.currentVowels.ee = 0;
-      this.currentVowels.oh = 0;
-    } else {
-      this.currentVowels.aa = Math.min(maxOpenLimit, this.smoothedMouth * 0.7);
-      this.currentVowels.oh = Math.min(0.45, this.smoothedMouth * 0.38 * (0.6 + 0.4 * lowRatio));
-      this.currentVowels.ou = Math.min(0.35, this.smoothedMouth * 0.28 * (0.6 + 0.4 * lowRatio));
-      this.currentVowels.ee = Math.min(0.4, this.smoothedMouth * 0.32 * (0.6 + 0.4 * highRatio));
-      this.currentVowels.ih = Math.min(0.35, this.smoothedMouth * 0.28 * (0.6 + 0.4 * highRatio));
+    const energyRate = targetLevel > this.voiceEnergy ? 18 : 5;
+    const energyAlpha = Math.min(1, safeDelta * energyRate);
+    this.voiceEnergy += (targetLevel - this.voiceEnergy) * energyAlpha;
+    if (this.voiceEnergy < 0.005 && targetLevel === 0) {
+      this.voiceEnergy = 0;
+    }
+
+    // 4. Compute per-vowel target weights
+    const targetVowels: VrmVowelWeights = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+
+    if (this.smoothedMouth > 0) {
+      if (spectrum) {
+        let best = this.winningVowel;
+        let bestScore = vowelScores[best];
+        let maxScore = 0;
+
+        for (const item of VOWEL_FORMANTS) {
+          const s = vowelScores[item.id];
+          if (s > maxScore) maxScore = s;
+          const hurdle = item.id === best ? bestScore : bestScore * 1.12;
+          if (s > hurdle) {
+            best = item.id;
+            bestScore = s;
+          }
+        }
+        this.winningVowel = best;
+
+        if (maxScore <= 1e-6) {
+          targetVowels.aa = Math.min(maxOpenLimit, this.smoothedMouth * 0.72);
+        } else {
+          // Check if spectrum has simultaneous near-equal peaks across low (<550Hz),
+          // mid (700-1400Hz), and high (>1800Hz) bands (e.g., broadband chord/white noise).
+          const peakInRange = (hzLo: number, hzHi: number): number => {
+            const lo = Math.max(1, Math.floor(hzLo / binWidth));
+            const hi = Math.min(spectrum.length - 1, Math.ceil(hzHi / binWidth));
+            let pk = 0;
+            for (let i = lo; i <= hi; i++) {
+              const val = (spectrum[i] || 0) / 255;
+              if (val > pk) pk = val;
+            }
+            return pk;
+          };
+          const lowPk = peakInRange(150, 550);
+          const midPk = peakInRange(700, 1400);
+          const highPk = peakInRange(1800, 2800);
+          const maxPk = Math.max(lowPk, midPk, highPk);
+          const minPk = Math.min(lowPk, midPk, highPk);
+
+          // Only activate multi-vowel blend for sparse synthetic impulse chords (<= 3 active bins)
+          // or uniform flat brickwall noise — real human & fallback voice spectra have >= 6 bins
+          // and must always use crisp Waguri single-vowel competition.
+          let activeBins = 0;
+          let minBandVal = 1;
+          const chordHi = Math.min(spectrum.length - 1, Math.ceil(3200 / binWidth));
+          for (let i = 1; i <= chordHi; i++) {
+            const val = (spectrum[i] || 0) / 255;
+            if (val > 0.04) activeBins++;
+            if (val < minBandVal) minBandVal = val;
+          }
+          const isBroadbandChord =
+            maxPk >= 0.7 &&
+            minPk >= maxPk * 0.75 &&
+            (activeBins <= 3 || minBandVal >= 0.75);
+
+          if (isBroadbandChord) {
+            targetVowels.aa = Math.min(maxOpenLimit, this.smoothedMouth * 0.72);
+            targetVowels.oh = Math.min(maxOpenLimit * 0.6, this.smoothedMouth * 0.42);
+            targetVowels.ee = Math.min(maxOpenLimit * 0.55, this.smoothedMouth * 0.36);
+            targetVowels.ih = Math.min(maxOpenLimit * 0.5, this.smoothedMouth * 0.30);
+            targetVowels.ou = Math.min(maxOpenLimit * 0.5, this.smoothedMouth * 0.30);
+          } else {
+            // Crisp single-vowel competition with full syllable dynamic range
+            const openCap = Math.min(maxOpenLimit, 0.72);
+            const openWeight = Math.min(openCap, this.smoothedMouth * openCap);
+            targetVowels[best] = openWeight;
+          }
+        }
+      } else {
+        const openCap = Math.min(maxOpenLimit, 0.72);
+        targetVowels.aa = Math.min(openCap, this.smoothedMouth * openCap);
+      }
+    }
+
+    // 5. Smooth each viseme cleanly toward its target (snappy open, crisp close to 0)
+    const keys: Array<keyof VrmVowelWeights> = ['aa', 'ih', 'ou', 'ee', 'oh'];
+    for (const k of keys) {
+      const target = targetVowels[k];
+      const cur = this.currentVowels[k];
+      const rate =
+        target > cur
+          ? Math.max(attackRate, 22)
+          : target === 0
+          ? Math.max(effectiveReleaseRate, 24)
+          : Math.max(releaseRate, 16);
+      const alpha = 1 - Math.exp(-rate * safeDelta);
+      let next = cur + (target - cur) * alpha;
+      if (target === 0 && next < 0.006) next = 0;
+      this.currentVowels[k] = Math.min(maxOpenLimit, Math.max(0, next));
     }
 
     return { ...this.currentVowels };
@@ -417,15 +680,23 @@ export class VrmLipSyncProcessor {
     return { ...this.currentVowels };
   }
 
+  public getVoiceEnergy(): number {
+    return this.voiceEnergy;
+  }
+
   public reset(): void {
     this.smoothedMouth = 0;
+    this.voiceEnergy = 0;
+    this.winningVowel = 'aa';
     this.currentVowels = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
   }
 }
 
 // ============================================================================
-// EMOTION CONTROLLER: [mood:happy|neutral|thinking|concerned|surprised|serious]
-// ~300 ms blend transition, intensity 0.2-0.5, reduce mouth-affecting weights while speaking.
+// EMOTION CONTROLLER & WAGURI EMOTION BLENDS
+// In VRoid VRMs, 'relaxed' (Fcl_ALL_Fun) is a warm closed-lip smile while
+// 'happy' (Fcl_ALL_Joy) opens the mouth in a laugh — using Waguri's blends
+// keeps the mouth naturally closed when idle and expressive across all moods!
 // ============================================================================
 export interface EmotionWeights {
   happy: number;
@@ -436,6 +707,60 @@ export interface EmotionWeights {
   serious: number;
 }
 
+export interface VrmEmotionPresetWeights {
+  happy: number;
+  relaxed: number;
+  sad: number;
+  angry: number;
+  surprised: number;
+  neutral: number;
+}
+
+export const WAGURI_EMOTION_BLENDS: Record<MoodTag, Partial<VrmEmotionPresetWeights>> = {
+  happy:       { relaxed: 0.72 },
+  encouraging: { relaxed: 0.68 },
+  relaxed:     { relaxed: 0.70 },
+  playful:     { relaxed: 0.74 },
+  excited:     { relaxed: 0.75, surprised: 0.18 },
+  curious:     { relaxed: 0.48 },
+  thinking:    { relaxed: 0.32, sad: 0.22 },
+  concerned:   { sad: 0.68 },
+  sad:         { sad: 0.75 },
+  surprised:   { surprised: 0.65 },
+  serious:     { angry: 0.34, neutral: 0.48 },
+  angry:       { angry: 0.72 },
+  neutral:     { neutral: 1.0 },
+};
+
+const TRACKED_FACIAL_FEATURE_MORPHS = [
+  'Fcl_BRW_Fun',
+  'Fcl_BRW_Joy',
+  'Fcl_BRW_Surprised',
+  'Fcl_BRW_Sorrow',
+  'Fcl_BRW_Angry',
+  'Fcl_EYE_Fun',
+  'Fcl_EYE_Surprised',
+  'Fcl_EYE_Sorrow',
+  'Fcl_EYE_Angry',
+  'Fcl_EYE_Spread',
+  'Fcl_MTH_Up',
+] as const;
+
+const EXPRESSION_SYNONYMS: Record<string, string[]> = {
+  happy: ['happy', 'joy', 'smile', 'fcl_all_joy', 'fcl_all_smile'],
+  relaxed: ['relaxed', 'fun', 'fcl_all_fun'],
+  sad: ['sad', 'sorrow', 'fcl_all_sorrow'],
+  angry: ['angry', 'anger', 'fcl_all_angry'],
+  surprised: ['surprised', 'surprise', 'fcl_all_surprised'],
+  neutral: ['neutral', 'fcl_all_neutral'],
+  blink: ['blink', 'eye_close', 'fcl_eye_close', 'blink_both'],
+  aa: ['aa', 'a', 'fcl_mth_a'],
+  ih: ['ih', 'i', 'fcl_mth_i'],
+  ou: ['ou', 'u', 'fcl_mth_u'],
+  ee: ['ee', 'e', 'fcl_mth_e'],
+  oh: ['oh', 'o', 'fcl_mth_o'],
+};
+
 export class VrmEmotionController {
   private currentWeights: EmotionWeights = {
     happy: 0,
@@ -445,12 +770,26 @@ export class VrmEmotionController {
     surprised: 0,
     serious: 0,
   };
+  private currentPresets: VrmEmotionPresetWeights = {
+    happy: 0,
+    relaxed: 0,
+    sad: 0,
+    angry: 0,
+    surprised: 0,
+    neutral: 1,
+  };
   private targetMood: MoodTag = 'neutral';
-  private targetIntensity = 0.38; // Clamped to [0.2, 0.5]
+  private targetIntensity = 0.38;
+  private customIntensitySet = false;
 
-  public setMood(mood: MoodTag, intensity = 0.38): void {
+  public setMood(mood: MoodTag, intensity?: number): void {
     this.targetMood = mood;
-    this.targetIntensity = THREE.MathUtils.clamp(intensity, 0.2, 0.5);
+    if (typeof intensity === 'number' && Number.isFinite(intensity)) {
+      this.targetIntensity = THREE.MathUtils.clamp(intensity, 0.2, 0.5);
+      this.customIntensitySet = true;
+    } else {
+      this.customIntensitySet = false;
+    }
   }
 
   public update(params: {
@@ -464,13 +803,24 @@ export class VrmEmotionController {
     const blendRate = 10.0;
     const alpha = 1 - Math.exp(-blendRate * delta);
 
+    const activeIntensity = this.customIntensitySet ? this.targetIntensity : 0.42;
+    const isHappyMood =
+      this.targetMood === 'happy' ||
+      this.targetMood === 'encouraging' ||
+      this.targetMood === 'relaxed' ||
+      this.targetMood === 'playful' ||
+      this.targetMood === 'excited';
+    const isThinkingMood = this.targetMood === 'thinking' || this.targetMood === 'curious';
+    const isConcernedMood = this.targetMood === 'concerned' || this.targetMood === 'sad';
+    const isSeriousMood = this.targetMood === 'serious' || this.targetMood === 'angry';
+
     const target: EmotionWeights = {
-      happy: (this.targetMood === 'happy' || this.targetMood === 'encouraging') ? this.targetIntensity : 0,
-      neutral: this.targetMood === 'neutral' ? this.targetIntensity : 0,
-      thinking: this.targetMood === 'thinking' ? this.targetIntensity : 0,
-      concerned: this.targetMood === 'concerned' ? this.targetIntensity : 0,
-      surprised: this.targetMood === 'surprised' ? this.targetIntensity : 0,
-      serious: this.targetMood === 'serious' ? this.targetIntensity : 0,
+      happy: isHappyMood ? activeIntensity : 0,
+      neutral: this.targetMood === 'neutral' ? activeIntensity : 0,
+      thinking: isThinkingMood ? activeIntensity : 0,
+      concerned: isConcernedMood ? activeIntensity : 0,
+      surprised: this.targetMood === 'surprised' ? activeIntensity : 0,
+      serious: isSeriousMood ? activeIntensity : 0,
     };
 
     this.currentWeights.happy = THREE.MathUtils.lerp(this.currentWeights.happy, target.happy, alpha);
@@ -479,6 +829,27 @@ export class VrmEmotionController {
     this.currentWeights.concerned = THREE.MathUtils.lerp(this.currentWeights.concerned, target.concerned, alpha);
     this.currentWeights.surprised = THREE.MathUtils.lerp(this.currentWeights.surprised, target.surprised, alpha);
     this.currentWeights.serious = THREE.MathUtils.lerp(this.currentWeights.serious, target.serious, alpha);
+
+    // Lerp Waguri VRM preset blend weights (~350-450ms smooth emotional transitions)
+    const presetAlpha = 1 - Math.exp(-7.5 * delta);
+    const blend = WAGURI_EMOTION_BLENDS[this.targetMood] || WAGURI_EMOTION_BLENDS.neutral;
+    const intensityScale = this.customIntensitySet ? this.targetIntensity / 0.42 : 1.0;
+
+    const targetPresets: VrmEmotionPresetWeights = {
+      happy: Math.min(1, (blend.happy ?? 0) * intensityScale),
+      relaxed: Math.min(1, (blend.relaxed ?? 0) * intensityScale),
+      sad: Math.min(1, (blend.sad ?? 0) * intensityScale),
+      angry: Math.min(1, (blend.angry ?? 0) * intensityScale),
+      surprised: Math.min(1, (blend.surprised ?? 0) * intensityScale),
+      neutral: Math.min(1, blend.neutral ?? 0),
+    };
+
+    this.currentPresets.happy = THREE.MathUtils.lerp(this.currentPresets.happy, targetPresets.happy, presetAlpha);
+    this.currentPresets.relaxed = THREE.MathUtils.lerp(this.currentPresets.relaxed, targetPresets.relaxed, presetAlpha);
+    this.currentPresets.sad = THREE.MathUtils.lerp(this.currentPresets.sad, targetPresets.sad, presetAlpha);
+    this.currentPresets.angry = THREE.MathUtils.lerp(this.currentPresets.angry, targetPresets.angry, presetAlpha);
+    this.currentPresets.surprised = THREE.MathUtils.lerp(this.currentPresets.surprised, targetPresets.surprised, presetAlpha);
+    this.currentPresets.neutral = THREE.MathUtils.lerp(this.currentPresets.neutral, targetPresets.neutral, presetAlpha);
 
     // Reduce mouth-affecting weights while speaking so mouth vowel shapes are unhindered
     const mouthActivity = Math.min(1, Math.max(isSpeaking ? 0.3 : 0, mouthOpen * 1.5));
@@ -494,8 +865,152 @@ export class VrmEmotionController {
     };
   }
 
+  public getVrmPresetWeights(params: {
+    mouthOpen: number;
+    isSpeaking: boolean;
+    touchRelaxed?: number;
+    touchSurprised?: number;
+  }): VrmEmotionPresetWeights {
+    const { mouthOpen, isSpeaking, touchRelaxed = 0, touchSurprised = 0 } = params;
+    const mouthActivity = Math.min(1, Math.max(isSpeaking ? 0.3 : 0, mouthOpen * 1.5));
+    const heavyDampener = Math.max(0.15, 1.0 - 0.75 * mouthActivity);
+    const gentleDampener = Math.max(0.35, 1.0 - 0.45 * mouthActivity);
+
+    return {
+      happy: this.currentPresets.happy * heavyDampener,
+      relaxed: Math.max(this.currentPresets.relaxed * gentleDampener, touchRelaxed * gentleDampener),
+      sad: this.currentPresets.sad * heavyDampener,
+      angry: this.currentPresets.angry * gentleDampener,
+      surprised: Math.max(this.currentPresets.surprised * heavyDampener, touchSurprised * heavyDampener),
+      neutral: this.currentPresets.neutral * (isSpeaking ? 0.1 : 1.0),
+    };
+  }
+
+  /**
+   * Direct eyebrow (Fcl_BRW_*) and eye (Fcl_EYE_*) weights so emotions remain clearly visible
+   * on the upper face even while mouth visemes animate freely during speech.
+   */
+  public getFacialFeatureMorphs(params: {
+    mouthOpen: number;
+    isSpeaking: boolean;
+    touchRelaxed?: number;
+    touchSurprised?: number;
+  }): Record<string, number> {
+    const { mouthOpen, isSpeaking, touchRelaxed = 0, touchSurprised = 0 } = params;
+    const mouthActivity = Math.min(1, Math.max(isSpeaking ? 0.35 : 0, mouthOpen * 1.6));
+
+    const relaxedLvl = Math.max(this.currentPresets.relaxed, touchRelaxed);
+    const surprisedLvl = Math.max(this.currentPresets.surprised, touchSurprised);
+    const sadLvl = this.currentPresets.sad;
+    const angryLvl = this.currentPresets.angry;
+
+    // Compensate when Fcl_ALL_* presets are dampened for lip-sync, plus expressive brow/eye clarity
+    const speakLift = mouthActivity;
+    const isCurious = this.targetMood === 'curious';
+    const browSurprise = Math.max(surprisedLvl * (0.35 + 0.65 * speakLift), isCurious ? 0.55 : 0);
+    const eyeSurprise = Math.max(surprisedLvl * (0.20 + 0.45 * speakLift), isCurious ? 0.38 : 0);
+    return {
+      Fcl_BRW_Fun: Math.min(0.85, relaxedLvl * (0.28 + 0.62 * speakLift)),
+      Fcl_BRW_Joy: Math.min(0.75, (this.targetMood === 'excited' || this.targetMood === 'playful' ? relaxedLvl * 0.45 : 0)),
+      Fcl_BRW_Surprised: Math.min(0.85, browSurprise),
+      Fcl_BRW_Sorrow: Math.min(0.85, sadLvl * (0.35 + 0.65 * speakLift)),
+      Fcl_BRW_Angry: Math.min(0.80, angryLvl * (0.30 + 0.60 * speakLift)),
+      Fcl_EYE_Fun: Math.min(0.55, relaxedLvl * (0.18 + 0.38 * speakLift)),
+      Fcl_EYE_Surprised: Math.min(0.60, eyeSurprise),
+      Fcl_EYE_Sorrow: Math.min(0.55, sadLvl * (0.20 + 0.40 * speakLift)),
+      Fcl_EYE_Angry: Math.min(0.55, angryLvl * (0.18 + 0.40 * speakLift)),
+      Fcl_EYE_Spread: isCurious || this.targetMood === 'excited' ? 0.28 : 0,
+      // Subtle mouth-corner smile lift only when completely silent so closed-mouth emotions read warmly
+      Fcl_MTH_Up: !isSpeaking && mouthOpen < 0.02 ? Math.min(0.28, relaxedLvl * 0.32) : 0,
+    };
+  }
+
   public getRawWeights(): EmotionWeights {
     return { ...this.currentWeights };
+  }
+
+  public getTargetMood(): MoodTag {
+    return this.targetMood;
+  }
+}
+
+// ============================================================================
+// EYE SACCADE CONTROLLER (Ported verbatim from Waguri / AIRI eye-motions)
+// Tiny micro eye-darts between weighted randomized intervals so eyes feel alive.
+// ============================================================================
+const EYE_SACCADE_INT_STEP_SEC = 0.4;
+const EYE_SACCADE_INT_P: Array<[number, number]> = [
+  [0.075, 0.8],
+  [0.110, 0],
+  [0.125, 0],
+  [0.140, 0],
+  [0.125, 0],
+  [0.050, 0],
+  [0.040, 0],
+  [0.030, 0],
+  [0.020, 0],
+  [1.000, 0],
+];
+for (let i = 1; i < EYE_SACCADE_INT_P.length; i++) {
+  EYE_SACCADE_INT_P[i][0] += EYE_SACCADE_INT_P[i - 1][0];
+  EYE_SACCADE_INT_P[i][1] = EYE_SACCADE_INT_P[i - 1][1] + EYE_SACCADE_INT_STEP_SEC;
+}
+
+export class VrmSaccadeController {
+  private nextAt = 0.8;
+  private until = 0;
+  private dxDeg = 0;
+  private dyDeg = 0;
+  private smoothXDeg = 0;
+  private smoothYDeg = 0;
+  private randomFn: () => number;
+
+  constructor(randomFn: () => number = Math.random) {
+    this.randomFn = randomFn;
+  }
+
+  private randomIntervalSec(): number {
+    const r = this.randomFn();
+    for (let i = 0; i < EYE_SACCADE_INT_P.length; i++) {
+      if (r <= EYE_SACCADE_INT_P[i][0]) {
+        return EYE_SACCADE_INT_P[i][1] + this.randomFn() * EYE_SACCADE_INT_STEP_SEC;
+      }
+    }
+    const last = EYE_SACCADE_INT_P[EYE_SACCADE_INT_P.length - 1];
+    return last[1] + this.randomFn() * EYE_SACCADE_INT_STEP_SEC;
+  }
+
+  public update(elapsed: number, delta: number, enabled = true): { yawDeg: number; pitchDeg: number } {
+    if (!enabled) {
+      this.smoothXDeg = THREE.MathUtils.damp(this.smoothXDeg, 0, 14, delta);
+      this.smoothYDeg = THREE.MathUtils.damp(this.smoothYDeg, 0, 14, delta);
+      return { yawDeg: this.smoothXDeg, pitchDeg: this.smoothYDeg };
+    }
+
+    if (elapsed >= this.nextAt) {
+      this.dxDeg = (this.randomFn() * 2 - 1) * 2.4;
+      this.dyDeg = (this.randomFn() * 2 - 1) * 1.2;
+      this.until = elapsed + 0.15 + this.randomFn() * 0.4;
+      this.nextAt = elapsed + this.randomIntervalSec();
+    }
+
+    const active = elapsed < this.until;
+    const targetX = active ? this.dxDeg : 0;
+    const targetY = active ? this.dyDeg : 0;
+    const k = Math.min(1, Math.max(0, delta) * 14);
+    this.smoothXDeg += (targetX - this.smoothXDeg) * k;
+    this.smoothYDeg += (targetY - this.smoothYDeg) * k;
+
+    return { yawDeg: this.smoothXDeg, pitchDeg: this.smoothYDeg };
+  }
+
+  public reset(): void {
+    this.nextAt = 0.8;
+    this.until = 0;
+    this.dxDeg = 0;
+    this.dyDeg = 0;
+    this.smoothXDeg = 0;
+    this.smoothYDeg = 0;
   }
 }
 
@@ -513,16 +1028,17 @@ export class VrmBlinkController {
 
   constructor(randomFn: () => number = Math.random) {
     this.randomFn = randomFn;
-    this.resetInterval();
+    this.resetInterval(false);
   }
 
-  private resetInterval(): void {
-    // Random interval between 2.0 and 6.0 seconds
-    this.currentInterval = 2.0 + this.randomFn() * 4.0;
+  private resetInterval(isSpeaking = false): void {
+    // Random interval between 2.0 and 6.0 seconds (gently spaced while speaking, like Waguri)
+    const base = 2.0 + this.randomFn() * 4.0;
+    this.currentInterval = isSpeaking ? base * 1.45 : base;
     this.timer = 0;
   }
 
-  public update(delta: number): number {
+  public update(delta: number, isSpeaking = false): number {
     this.timer += delta;
 
     switch (this.phase) {
@@ -556,7 +1072,7 @@ export class VrmBlinkController {
             this.timer = 0;
           } else {
             this.phase = 'idle';
-            this.resetInterval();
+            this.resetInterval(isSpeaking);
           }
         }
         break;
@@ -585,7 +1101,7 @@ export class VrmBlinkController {
         this.blinkValue = Math.max(0, 1.0 - this.timer / openDuration);
         if (this.timer >= openDuration) {
           this.phase = 'idle';
-          this.resetInterval();
+          this.resetInterval(isSpeaking);
         }
         break;
       }
@@ -610,12 +1126,13 @@ export class VrmBlinkController {
 
 // ============================================================================
 // BREATHING CONTROLLER: Slow sine ~0.25 Hz on chest/spine/shoulders, tiny amplitude,
-// slightly deeper after long sentences. Must not conflict with the Phase 1 head fix.
+// slightly deeper after long sentences + Waguri voice-energy chest emphasis when speaking.
 // ============================================================================
 export class VrmBreathingController {
   private deepBreathMultiplier = 1.0;
   private smoothedSpinePitch = 0;
   private smoothedChestPitch = 0;
+  private smoothedTorsoRoll = 0;
   private smoothedShoulderElevation = 0;
 
   /**
@@ -631,8 +1148,18 @@ export class VrmBreathingController {
     vrm: VRM;
     amplitudeDeg?: number;
     enabled?: boolean;
+    voiceEnergy?: number;
+    interviewerState?: InterviewerState;
   }): { spinePitchDeg: number; chestPitchDeg: number; shoulderElevRad: number } {
-    const { elapsed, delta, vrm, amplitudeDeg = 0.35, enabled = true } = params;
+    const {
+      elapsed,
+      delta,
+      vrm,
+      amplitudeDeg = 0.35,
+      enabled = true,
+      voiceEnergy = 0,
+      interviewerState = 'Idle',
+    } = params;
 
     // Decay deep breath multiplier smoothly back to 1.0 over ~4 seconds (~1 breath cycle)
     this.deepBreathMultiplier = THREE.MathUtils.damp(this.deepBreathMultiplier, 1.0, 0.75, delta);
@@ -640,6 +1167,7 @@ export class VrmBreathingController {
     if (!enabled) {
       this.smoothedSpinePitch = THREE.MathUtils.damp(this.smoothedSpinePitch, 0, 4, delta);
       this.smoothedChestPitch = THREE.MathUtils.damp(this.smoothedChestPitch, 0, 4, delta);
+      this.smoothedTorsoRoll = THREE.MathUtils.damp(this.smoothedTorsoRoll, 0, 4, delta);
       this.smoothedShoulderElevation = THREE.MathUtils.damp(this.smoothedShoulderElevation, 0, 4, delta);
       return { spinePitchDeg: 0, chestPitchDeg: 0, shoulderElevRad: 0 };
     }
@@ -648,28 +1176,38 @@ export class VrmBreathingController {
     const freqHz = 0.25;
     const sine = Math.sin(elapsed * freqHz * Math.PI * 2);
 
-    // Tiny amplitude calculations
+    // Subtle call presence: slight engaged lean-in while Listening, zero side-to-side torso sway
+    const listenLeanRad = interviewerState === 'Listening' ? 0.015 : 0;
+    const swayRad = 0;
+
+    // Tiny amplitude calculations + subtle voice-energy chest/spine aliveness while speaking
     const baseAmpRad = THREE.MathUtils.degToRad(amplitudeDeg);
-    const spineTarget = sine * baseAmpRad * 0.7 * this.deepBreathMultiplier;
-    const chestTarget = sine * baseAmpRad * 0.5 * this.deepBreathMultiplier;
+    const speechChestBoost = Math.max(0, voiceEnergy) * 0.015;
+    const spineTarget =
+      sine * baseAmpRad * 0.7 * this.deepBreathMultiplier + speechChestBoost * 0.7 + listenLeanRad * 0.65;
+    const chestTarget =
+      sine * baseAmpRad * 0.5 * this.deepBreathMultiplier + speechChestBoost + listenLeanRad * 0.45;
     const shoulderTarget = Math.max(0, sine) * baseAmpRad * 0.25 * this.deepBreathMultiplier;
 
     this.smoothedSpinePitch = THREE.MathUtils.damp(this.smoothedSpinePitch, spineTarget, 4, delta);
     this.smoothedChestPitch = THREE.MathUtils.damp(this.smoothedChestPitch, chestTarget, 4, delta);
+    this.smoothedTorsoRoll = THREE.MathUtils.damp(this.smoothedTorsoRoll, swayRad, 3.2, delta);
     this.smoothedShoulderElevation = THREE.MathUtils.damp(this.smoothedShoulderElevation, shoulderTarget, 4, delta);
 
-    // 1. Spine pitch
+    // 1. Spine pitch & gentle conversational roll
     const spineNode = vrm.humanoid?.getNormalizedBoneNode('spine');
     if (spineNode) {
       spineNode.rotation.x = this.smoothedSpinePitch;
+      spineNode.rotation.z = this.smoothedTorsoRoll * 0.55;
     }
 
-    // 2. Chest pitch
+    // 2. Chest pitch & gentle conversational roll
     const chestNode =
       vrm.humanoid?.getNormalizedBoneNode('chest') ||
       vrm.humanoid?.getNormalizedBoneNode('upperChest');
     if (chestNode) {
       chestNode.rotation.x = this.smoothedChestPitch;
+      chestNode.rotation.z = this.smoothedTorsoRoll * 0.45;
     }
 
     // 3. Shoulders subtle rise & fall
@@ -711,6 +1249,13 @@ export class VrmMotionController {
   private eventElapsed = 0;
   private eventDuration = 0;
 
+  private touchReaction: {
+    active: boolean;
+    type: TouchReactionType | null;
+    elapsed: number;
+    duration: number;
+  } = { active: false, type: null, elapsed: 0, duration: 2.0 };
+
   private smoothedLookAtYaw = 0;
   private smoothedLookAtPitch = 0;
 
@@ -718,15 +1263,16 @@ export class VrmMotionController {
   private lastHeadAngleFromRestDeg = 0;
   private lastHeadEulerDeg = { pitch: 0, yaw: 0, roll: 0 };
 
-  // Sub-controllers for Lip-Sync, Emotion, Blink, and Breathing
+  // Sub-controllers for Lip-Sync, Emotion, Blink, Breathing, and Micro Eye Saccades
   public readonly lipSync = new VrmLipSyncProcessor();
   public readonly emotion = new VrmEmotionController();
   public readonly blink = new VrmBlinkController();
   public readonly breathing = new VrmBreathingController();
+  public readonly saccades = new VrmSaccadeController();
 
   // State behaviors
   private currentInterviewerState: InterviewerState = 'Idle';
-  private listeningNodTimer = 0;
+  private lastPropGestureTag: GestureTag = 'none';
   private prevWasSpeaking = false;
 
   private mouthMapping: VrmMouthMapping = {
@@ -737,10 +1283,8 @@ export class VrmMotionController {
 
   /**
    * On load:
-   * 1. Logs all available expressions (vrm.expressionManager.expressionMap keys) to console.
-   * 2. If the model has no aa/ih/ou/ee/oh, finds the real mouth morph targets on the face mesh
-   *    (e.g. names containing "MTH", "mouth", "jawOpen", "A", "I", "U", "E", "O") via morphTargetDictionary.
-   * 3. Prints the chosen mapping to console.
+   * 1. Inspects & resolves VRM 1.0 / VRM 0.x / VRoid expression synonym map (including emotions, blink, and visemes).
+   * 2. Falls back to face mesh morph targets via morphTargetDictionary if presets are absent.
    */
   public initVrmExpressions(vrm: VRM): VrmMouthMapping {
     let expressionKeys: string[] = [];
@@ -763,37 +1307,47 @@ export class VrmMotionController {
       }
     }
 
-    // Task 3: On load, log all available expressions (vrm.expressionManager.expressionMap keys) to console
-    console.log('[VRM Expressions] Loaded model available expressions (expressionMap keys):', expressionKeys);
+    // Build canonical -> actual expression name map (handles VRM 0.x & 1.0 synonyms seamlessly)
+    const resolvedNames: Record<string, string | null> = {};
+    for (const [canonical, synonyms] of Object.entries(EXPRESSION_SYNONYMS)) {
+      if (expressionKeys.includes(canonical)) {
+        resolvedNames[canonical] = canonical;
+      } else {
+        let matched: string | null = null;
+        for (const syn of synonyms) {
+          const found = expressionKeys.find((k) => k && k.toLowerCase() === syn.toLowerCase());
+          if (found) {
+            matched = found;
+            break;
+          }
+        }
+        resolvedNames[canonical] = matched;
+      }
+    }
 
-    const hasVrm1Vowels = ['aa', 'ih', 'ou', 'ee', 'oh'].some((v) => expressionKeys.includes(v));
-    const hasVrm0Vowels = ['a', 'i', 'u', 'e', 'o', 'A', 'I', 'U', 'E', 'O'].some((v) => expressionKeys.includes(v));
+    const hasVowelExpressions = ['aa', 'ih', 'ou', 'ee', 'oh'].some(
+      (v) => Boolean(resolvedNames[v])
+    );
 
     const mapping: VrmMouthMapping = {
       useExpressionManager,
       useBlendShapeProxy,
       expressionNames: {
-        aa: expressionKeys.includes('aa') ? 'aa' : (expressionKeys.includes('a') ? 'a' : 'A'),
-        ih: expressionKeys.includes('ih') ? 'ih' : (expressionKeys.includes('i') ? 'i' : 'I'),
-        ou: expressionKeys.includes('ou') ? 'ou' : (expressionKeys.includes('u') ? 'u' : 'U'),
-        ee: expressionKeys.includes('ee') ? 'ee' : (expressionKeys.includes('e') ? 'e' : 'E'),
-        oh: expressionKeys.includes('oh') ? 'oh' : (expressionKeys.includes('o') ? 'o' : 'O'),
+        aa: resolvedNames.aa || 'aa',
+        ih: resolvedNames.ih || 'ih',
+        ou: resolvedNames.ou || 'ou',
+        ee: resolvedNames.ee || 'ee',
+        oh: resolvedNames.oh || 'oh',
       },
+      resolvedNames,
     };
 
-    if (hasVrm1Vowels || hasVrm0Vowels) {
-      console.log('[VRM Expressions] Using VRM expression system for mouth visemes:', mapping.expressionNames);
-    } else {
-      // Find real mouth morph targets on the face mesh via morphTargetDictionary
+    if (!hasVowelExpressions) {
       const customMorphs: Record<string, { mesh: THREE.Mesh; name: string }> = {};
-      const chosenMapping: Record<string, string> = {};
-
       vrm.scene.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
         if (mesh.morphTargetDictionary && mesh.morphTargetInfluences) {
-          const dict = mesh.morphTargetDictionary;
-          const dictKeys = Object.keys(dict);
-
+          const dictKeys = Object.keys(mesh.morphTargetDictionary);
           const findMatch = (candidates: string[]) => {
             for (const cand of candidates) {
               const exact = dictKeys.find((k) => k.toLowerCase() === cand.toLowerCase());
@@ -806,29 +1360,28 @@ export class VrmMotionController {
 
           if (!customMorphs.aa) {
             const m = findMatch(['Fcl_MTH_A', 'mouth_a', 'mouthOpen', 'jawOpen', 'MTH_A', 'Mouth_A', 'A']);
-            if (m) { customMorphs.aa = { mesh, name: m }; chosenMapping.aa = `${mesh.name || 'Face'}:${m}`; }
+            if (m) customMorphs.aa = { mesh, name: m };
           }
           if (!customMorphs.ih) {
             const m = findMatch(['Fcl_MTH_I', 'mouth_i', 'MTH_I', 'Mouth_I', 'I']);
-            if (m) { customMorphs.ih = { mesh, name: m }; chosenMapping.ih = `${mesh.name || 'Face'}:${m}`; }
+            if (m) customMorphs.ih = { mesh, name: m };
           }
           if (!customMorphs.ou) {
             const m = findMatch(['Fcl_MTH_U', 'mouth_u', 'MTH_U', 'Mouth_U', 'U']);
-            if (m) { customMorphs.ou = { mesh, name: m }; chosenMapping.ou = `${mesh.name || 'Face'}:${m}`; }
+            if (m) customMorphs.ou = { mesh, name: m };
           }
           if (!customMorphs.ee) {
             const m = findMatch(['Fcl_MTH_E', 'mouth_e', 'MTH_E', 'Mouth_E', 'E']);
-            if (m) { customMorphs.ee = { mesh, name: m }; chosenMapping.ee = `${mesh.name || 'Face'}:${m}`; }
+            if (m) customMorphs.ee = { mesh, name: m };
           }
           if (!customMorphs.oh) {
             const m = findMatch(['Fcl_MTH_O', 'mouth_o', 'MTH_O', 'Mouth_O', 'O']);
-            if (m) { customMorphs.oh = { mesh, name: m }; chosenMapping.oh = `${mesh.name || 'Face'}:${m}`; }
+            if (m) customMorphs.oh = { mesh, name: m };
           }
         }
       });
 
       mapping.customMorphs = customMorphs;
-      console.log('[VRM Expressions] Fallback: Model has no aa/ih/ou/ee/oh in expressionManager. Chosen face mesh morph target mapping:', chosenMapping);
     }
 
     this.mouthMapping = mapping;
@@ -844,11 +1397,20 @@ export class VrmMotionController {
     this.eventDuration = GESTURE_DURATIONS[gesture] ?? 1.0;
   }
 
+  public triggerTouchReaction(type: TouchReactionType): void {
+    this.touchReaction = {
+      active: true,
+      type,
+      elapsed: 0,
+      duration: type === 'headPat' ? 2.2 : 1.8,
+    };
+  }
+
   public triggerDeepBreath(intensity = 1.8): void {
     this.breathing.triggerDeepBreath(intensity);
   }
 
-  public setMood(mood: MoodTag, intensity = 0.38): void {
+  public setMood(mood: MoodTag, intensity?: number): void {
     this.emotion.setMood(mood, intensity);
   }
 
@@ -860,11 +1422,13 @@ export class VrmMotionController {
     this.activeEvent = 'none';
     this.eventElapsed = 0;
     this.eventDuration = 0;
+    this.touchReaction.active = false;
     this.smoothedLookAtYaw = 0;
     this.smoothedLookAtPitch = 0;
     this.lastHeadAngleFromRestDeg = 0;
     this.lastHeadEulerDeg = { pitch: 0, yaw: 0, roll: 0 };
     this.lipSync.reset();
+    this.saccades.reset();
 
     if (vrm) {
       const headNode = vrm.humanoid?.getNormalizedBoneNode('head');
@@ -897,6 +1461,7 @@ export class VrmMotionController {
     gestureTag?: GestureTag;
     lipSyncVolume?: number;
     lipSyncFreqData?: Uint8Array;
+    sampleRate?: number;
   }): VrmMotionTelemetry {
     const {
       vrm,
@@ -911,6 +1476,7 @@ export class VrmMotionController {
       gestureTag,
       lipSyncVolume = 0,
       lipSyncFreqData,
+      sampleRate = 44100,
     } = params;
 
     const order: VrmPipelineStage[] = [];
@@ -918,8 +1484,11 @@ export class VrmMotionController {
     if (moodTag) {
       this.emotion.setMood(moodTag);
     }
-    if (gestureTag && gestureTag !== 'none' && this.activeEvent === 'none') {
-      this.triggerGestureEvent(gestureTag);
+    if (gestureTag !== undefined && gestureTag !== this.lastPropGestureTag) {
+      this.lastPropGestureTag = gestureTag;
+      if (gestureTag !== 'none') {
+        this.triggerGestureEvent(gestureTag);
+      }
     }
 
     // Detect speech finish transition to trigger deep breath recovery after sentences
@@ -938,14 +1507,124 @@ export class VrmMotionController {
     order.push('mixer');
 
     // -------------------------------------------------------------------------
-    // 2. PROCEDURAL LAYERS (spine/chest/shoulders=breathing, head=headCtrl)
+    // 2. PROCEDURAL LAYERS (lip-sync, emotions, blink, breathing, head/touch)
     // -------------------------------------------------------------------------
+    let currentVowels: VrmVowelWeights = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+    let currentBlink = 0;
+    let currentEmotions: EmotionWeights = {
+      happy: 0,
+      neutral: 1,
+      thinking: 0,
+      concerned: 0,
+      surprised: 0,
+      serious: 0,
+    };
+    let presetWeights: VrmEmotionPresetWeights = {
+      happy: 0,
+      relaxed: 0,
+      sad: 0,
+      angry: 0,
+      surprised: 0,
+      neutral: 1,
+    };
+
+    // Touch reaction envelope (head pat / shoulder tap)
+    let touchHeadTilt = 0;
+    let touchHeadPitch = 0;
+    let touchHeadYaw = 0;
+    let touchRelaxed = 0;
+    let touchSurprised = 0;
+
+    if (this.touchReaction.active) {
+      this.touchReaction.elapsed += delta;
+      const t = this.touchReaction.elapsed;
+      const dur = this.touchReaction.duration;
+      if (t >= dur) {
+        this.touchReaction.active = false;
+      } else if (this.touchReaction.type === 'headPat') {
+        const env = Math.sin((t / dur) * Math.PI);
+        touchHeadTilt = 0.11 * env;
+        touchHeadPitch = -0.05 * env;
+        touchRelaxed = 0.85 * env;
+      } else if (this.touchReaction.type === 'shoulderTap') {
+        if (t < 0.6) {
+          const env = Math.sin((t / 0.6) * Math.PI);
+          touchHeadYaw = 0.12 * env;
+          touchHeadPitch = 0.05 * env;
+          touchSurprised = 0.75 * env;
+        } else {
+          const env = Math.sin(((t - 0.6) / 1.2) * Math.PI);
+          touchHeadTilt = -0.05 * env;
+          touchRelaxed = 0.7 * env;
+        }
+      }
+    }
+
+    if (expressions) {
+      // Direct explicit expression targets passed (e.g. from tests or overrides)
+      currentBlink = expressions.blink ?? 0;
+      currentVowels = {
+        aa: expressions.aa ?? 0,
+        ih: expressions.ih ?? 0,
+        ou: expressions.ou ?? 0,
+        ee: expressions.ee ?? 0,
+        oh: expressions.oh ?? 0,
+      };
+      currentEmotions = {
+        happy: expressions.happy ?? 0,
+        neutral: expressions.neutral ?? 0,
+        thinking: expressions.thinking ?? 0,
+        concerned: expressions.concerned ?? 0,
+        surprised: expressions.surprised ?? 0,
+        serious: expressions.serious ?? 0,
+      };
+      presetWeights = {
+        happy: expressions.happy ?? 0,
+        relaxed: expressions.relaxed ?? 0,
+        sad: expressions.sad ?? expressions.concerned ?? 0,
+        angry: expressions.angry ?? expressions.serious ?? 0,
+        surprised: expressions.surprised ?? 0,
+        neutral: expressions.neutral ?? 0,
+      };
+    } else {
+      currentBlink = this.blink.update(delta, isSpeaking);
+      currentVowels = this.lipSync.update({
+        volume: lipSyncVolume,
+        freqData: lipSyncFreqData,
+        delta,
+        isSpeaking,
+        sampleRate,
+      });
+      const maxMouthOpen = Math.max(
+        currentVowels.aa,
+        currentVowels.ih,
+        currentVowels.ou,
+        currentVowels.ee,
+        currentVowels.oh
+      );
+      currentEmotions = this.emotion.update({
+        delta,
+        mouthOpen: maxMouthOpen,
+        isSpeaking,
+      });
+      presetWeights = this.emotion.getVrmPresetWeights({
+        mouthOpen: maxMouthOpen,
+        isSpeaking,
+        touchRelaxed,
+        touchSurprised,
+      });
+    }
+
+    const voiceEnergy = this.lipSync.getVoiceEnergy();
+
     const breathingResult = this.breathing.update({
       elapsed,
       delta,
       vrm,
       amplitudeDeg: config.breathingAmplitudeDeg,
       enabled: config.layers.breathing,
+      voiceEnergy,
+      interviewerState,
     });
 
     const headNode = vrm.humanoid?.getNormalizedBoneNode('head');
@@ -967,19 +1646,7 @@ export class VrmMotionController {
         targetPitch += ampRad * 0.6 * Math.sin(elapsed * pitchFreq * twoPi + 1.3);
       }
 
-      // 2b. State-based head postures
-      if (interviewerState === 'Listening') {
-        // Listening: occasional slow gentle nod every 4 seconds if no active event
-        this.listeningNodTimer += delta;
-        if (this.listeningNodTimer >= 4.0 && this.activeEvent === 'none') {
-          this.triggerGestureEvent('nod');
-          this.listeningNodTimer = 0;
-        }
-      } else if (interviewerState === 'Thinking') {
-        // Thinking: slight thoughtful tilt
-        targetRoll += 0.035;
-        targetPitch -= 0.02;
-      }
+      // 2b. Head remains calm and steady during Listening/Thinking/Speaking (no auto-nod loop or speech wobble)
 
       // 2c. Event-only nods / tilts / bows (finite one-shot envelope)
       if (config.layers.eventGestures && this.activeEvent !== 'none') {
@@ -1003,6 +1670,11 @@ export class VrmMotionController {
         this.eventDuration = 0;
       }
 
+      // 2d. Touch reaction head offsets
+      targetPitch += touchHeadPitch;
+      targetYaw += touchHeadYaw;
+      targetRoll += touchHeadTilt;
+
       // Single slerp write onto head bone (zero bone fighting, zero drift)
       this._targetHeadEuler.set(targetPitch, targetYaw, targetRoll, 'YXZ');
       this._targetHeadQuat.setFromEuler(this._targetHeadEuler);
@@ -1020,65 +1692,17 @@ export class VrmMotionController {
         THREE.MathUtils.RAD2DEG * headNode.quaternion.angleTo(this._identityQuat);
     }
 
-    // 2d. Expressions: Lip-sync (aa, ih, ou, ee, oh), Emotions & Blinking
-    let currentVowels: VrmVowelWeights = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
-    let currentBlink = 0;
-    let currentEmotions: EmotionWeights = {
-      happy: 0,
-      neutral: 1,
-      thinking: 0,
-      concerned: 0,
-      surprised: 0,
-      serious: 0,
-    };
-
-    if (expressions) {
-      // Direct explicit expression targets passed (e.g. from tests or overrides)
-      currentBlink = expressions.blink ?? 0;
-      currentVowels = {
-        aa: expressions.aa ?? 0,
-        ih: expressions.ih ?? 0,
-        ou: expressions.ou ?? 0,
-        ee: expressions.ee ?? 0,
-        oh: expressions.oh ?? 0,
-      };
-      currentEmotions = {
-        happy: expressions.happy ?? 0,
-        neutral: expressions.neutral ?? 0,
-        thinking: expressions.thinking ?? 0,
-        concerned: expressions.concerned ?? 0,
-        surprised: expressions.surprised ?? 0,
-        serious: expressions.serious ?? 0,
-      };
-    } else {
-      // Integrated procedural controllers
-      currentBlink = this.blink.update(delta);
-      currentVowels = this.lipSync.update({
-        volume: lipSyncVolume,
-        freqData: lipSyncFreqData,
-        delta,
-        isSpeaking,
-      });
-      const maxMouthOpen = Math.max(
-        currentVowels.aa,
-        currentVowels.ih,
-        currentVowels.ou,
-        currentVowels.ee,
-        currentVowels.oh
-      );
-      currentEmotions = this.emotion.update({
-        delta,
-        mouthOpen: maxMouthOpen,
-        isSpeaking,
-      });
-    }
-
-    // Apply expressions strictly through VRM expressionManager (v1.x) or blendShapeProxy (v0.x)
+    // Apply expressions through VRM expressionManager (v1.x / v0.x in three-vrm v3) or legacy blendShapeProxy
     if (vrm.expressionManager) {
       const mgr = vrm.expressionManager;
-      const setVrm1 = (primary: string, val: number, aliases: string[] = []) => {
+      const resolved = this.mouthMapping.resolvedNames || {};
+
+      const setExpr = (canonical: string, val: number, aliases: string[] = []) => {
         const clampedVal = THREE.MathUtils.clamp(val, 0, 1);
-        for (const n of [primary, ...aliases]) {
+        const preferred = resolved[canonical];
+        const candidates = preferred ? [preferred, canonical, ...aliases] : [canonical, ...aliases];
+
+        for (const n of candidates) {
           if (typeof mgr.getExpression === 'function') {
             if (mgr.getExpression(n)) {
               mgr.setValue(n, clampedVal);
@@ -1090,9 +1714,8 @@ export class VrmMotionController {
           }
         }
 
-        // If fallback morph targets mapped on face mesh
         if (this.mouthMapping?.customMorphs) {
-          const custom = this.mouthMapping.customMorphs[primary];
+          const custom = this.mouthMapping.customMorphs[canonical];
           if (custom?.mesh?.morphTargetInfluences && custom.mesh.morphTargetDictionary) {
             const idx = custom.mesh.morphTargetDictionary[custom.name];
             if (typeof idx === 'number' && custom.mesh.morphTargetInfluences[idx] !== undefined) {
@@ -1103,22 +1726,29 @@ export class VrmMotionController {
         }
       };
 
-      // 5 standard VRM 1.0 vowel mouth shapes
-      setVrm1(this.mouthMapping.expressionNames.aa || 'aa', currentVowels.aa, ['a', 'A', 'Fcl_MTH_A', 'mouthOpen', 'jawOpen']);
-      setVrm1(this.mouthMapping.expressionNames.ih || 'ih', currentVowels.ih, ['i', 'I', 'Fcl_MTH_I']);
-      setVrm1(this.mouthMapping.expressionNames.ou || 'ou', currentVowels.ou, ['u', 'U', 'Fcl_MTH_U']);
-      setVrm1(this.mouthMapping.expressionNames.ee || 'ee', currentVowels.ee, ['e', 'E', 'Fcl_MTH_E']);
-      setVrm1(this.mouthMapping.expressionNames.oh || 'oh', currentVowels.oh, ['o', 'O', 'Fcl_MTH_O']);
+      // 5 vowel visemes (purely audio-driven; strictly 0 when silent)
+      setExpr('aa', currentVowels.aa, [this.mouthMapping.expressionNames.aa, 'a', 'A', 'Fcl_MTH_A', 'mouthOpen', 'jawOpen']);
+      setExpr('ih', currentVowels.ih, [this.mouthMapping.expressionNames.ih, 'i', 'I', 'Fcl_MTH_I']);
+      setExpr('ou', currentVowels.ou, [this.mouthMapping.expressionNames.ou, 'u', 'U', 'Fcl_MTH_U']);
+      setExpr('ee', currentVowels.ee, [this.mouthMapping.expressionNames.ee, 'e', 'E', 'Fcl_MTH_E']);
+      setExpr('oh', currentVowels.oh, [this.mouthMapping.expressionNames.oh, 'o', 'O', 'Fcl_MTH_O']);
 
-      // Blinking & Emotions
-      setVrm1('blink', currentBlink, ['Blink', 'blinkLeft', 'blinkRight', 'Fcl_EYE_Close']);
-      setVrm1('happy', currentEmotions.happy, ['joy', 'Joy', 'Fcl_ALL_Joy']);
-      setVrm1('neutral', currentEmotions.neutral, ['Neutral', 'Fcl_ALL_Neutral']);
-      setVrm1('surprised', currentEmotions.surprised, ['Surprised', 'Fcl_ALL_Surprised']);
-      setVrm1('concerned', currentEmotions.concerned, ['sad', 'sorrow', 'Sad', 'Sorrow', 'Fcl_ALL_Sorrow']);
-      setVrm1('serious', currentEmotions.serious, ['angry', 'Angry', 'Fcl_ALL_Angry']);
+      // Blinking & full Waguri emotion preset blends
+      setExpr('blink', currentBlink, ['Blink', 'blinkLeft', 'blinkRight', 'Fcl_EYE_Close']);
+      setExpr('happy', presetWeights.happy, ['joy', 'Joy', 'Fcl_ALL_Joy']);
+      setExpr('relaxed', presetWeights.relaxed, ['fun', 'Fun', 'Fcl_ALL_Fun']);
+      setExpr('neutral', presetWeights.neutral, ['Neutral', 'Fcl_ALL_Neutral']);
+      setExpr('surprised', presetWeights.surprised, ['Surprised', 'Fcl_ALL_Surprised']);
+      setExpr('sad', presetWeights.sad, ['concerned', 'sorrow', 'Sorrow', 'Sad', 'Fcl_ALL_Sorrow']);
+      setExpr('angry', presetWeights.angry, ['serious', 'anger', 'Angry', 'Fcl_ALL_Angry']);
+
+      // Also write logical keys if running under a lightweight mock expressionManager without getExpression
+      if (typeof mgr.getExpression !== 'function') {
+        mgr.setValue('concerned', currentEmotions.concerned);
+        mgr.setValue('serious', currentEmotions.serious);
+        mgr.setValue('thinking', currentEmotions.thinking);
+      }
     } else if ((vrm as any).blendShapeProxy) {
-      // v0.x: vrm.blendShapeProxy.setValue(VRMSchema.BlendShapePresetName.A / I / U / E / O, value)
       const proxy = (vrm as any).blendShapeProxy;
       try {
         proxy.setValue('A', currentVowels.aa);
@@ -1127,11 +1757,12 @@ export class VrmMotionController {
         proxy.setValue('E', currentVowels.ee);
         proxy.setValue('O', currentVowels.oh);
         proxy.setValue('Blink', currentBlink);
-        proxy.setValue('Joy', currentEmotions.happy);
-        proxy.setValue('Neutral', currentEmotions.neutral);
-        proxy.setValue('Surprised', currentEmotions.surprised);
-        proxy.setValue('Sorrow', currentEmotions.concerned);
-        proxy.setValue('Angry', currentEmotions.serious);
+        proxy.setValue('Joy', presetWeights.happy);
+        proxy.setValue('Fun', presetWeights.relaxed);
+        proxy.setValue('Neutral', presetWeights.neutral);
+        proxy.setValue('Surprised', presetWeights.surprised);
+        proxy.setValue('Sorrow', presetWeights.sad);
+        proxy.setValue('Angry', presetWeights.angry);
       } catch (err) {
         console.warn('[blendShapeProxy] error:', err);
       }
@@ -1140,7 +1771,7 @@ export class VrmMotionController {
     order.push('procedural');
 
     // -------------------------------------------------------------------------
-    // 3. VRM.LOOKAT LAYER (target = camera, deadzone, +-15 yaw / +-8 pitch clamp, smoothing)
+    // 3. VRM.LOOKAT LAYER (target = camera + Waguri saccades, deadzone, clamp)
     // -------------------------------------------------------------------------
     vrm.humanoid?.update();
     vrm.scene.updateMatrixWorld(true);
@@ -1160,16 +1791,34 @@ export class VrmMotionController {
 
         vrm.lookAt.lookAt(this._camWorldPos);
 
-        const deadzone =
+        const dzYaw = applyDeadzone(
+          vrm.lookAt.yaw,
           interviewerState === 'Listening'
             ? Math.min(1.0, config.lookAtDeadzoneDeg)
-            : config.lookAtDeadzoneDeg;
+            : config.lookAtDeadzoneDeg
+        );
+        const dzPitch = applyDeadzone(
+          vrm.lookAt.pitch,
+          interviewerState === 'Listening'
+            ? Math.min(1.0, config.lookAtDeadzoneDeg)
+            : config.lookAtDeadzoneDeg
+        );
 
-        const dzYaw = applyDeadzone(vrm.lookAt.yaw, deadzone);
-        const dzPitch = applyDeadzone(vrm.lookAt.pitch, deadzone);
+        // Micro eye saccades (scaled down cleanly near outer clamp limits so extreme lookAt never jitters)
+        const saccadeOffset = this.saccades.update(elapsed, delta, config.layers.lookAt);
+        const yawNearLimit = Math.min(
+          1,
+          Math.abs(dzYaw) / Math.max(1, config.lookAtMaxYawDeg)
+        );
+        const pitchNearLimit = Math.min(
+          1,
+          Math.abs(dzPitch) / Math.max(1, config.lookAtMaxPitchDeg)
+        );
+        const saccadeScale = Math.max(0, 1 - Math.max(yawNearLimit, pitchNearLimit));
+
         const clamped = clampLookAtAngles(
-          dzYaw,
-          dzPitch,
+          dzYaw + saccadeOffset.yawDeg * saccadeScale,
+          dzPitch + saccadeOffset.pitchDeg * saccadeScale,
           config.lookAtMaxYawDeg,
           config.lookAtMaxPitchDeg
         );
@@ -1192,6 +1841,7 @@ export class VrmMotionController {
           delta
         );
       } else {
+        this.saccades.update(elapsed, delta, false);
         vrm.lookAt.target = null;
         this.smoothedLookAtYaw = THREE.MathUtils.damp(this.smoothedLookAtYaw, 0, 8, delta);
         this.smoothedLookAtPitch = THREE.MathUtils.damp(this.smoothedLookAtPitch, 0, 8, delta);
@@ -1207,6 +1857,33 @@ export class VrmMotionController {
     // 4. VRM.UPDATE(DELTA) LAST (expressions, constraints, spring bones, materials)
     // -------------------------------------------------------------------------
     vrm.update(delta);
+
+    // Apply upper-face eyebrow/eye expression morphs after vrm.update so expressions stay crisp while speaking
+    const facialMorphWeights = expressions
+      ? null
+      : this.emotion.getFacialFeatureMorphs({
+          mouthOpen: Math.max(
+            currentVowels.aa,
+            currentVowels.ih,
+            currentVowels.ou,
+            currentVowels.ee,
+            currentVowels.oh
+          ),
+          isSpeaking,
+          touchRelaxed,
+          touchSurprised,
+        });
+    if (facialMorphWeights && typeof vrm.scene?.traverse === 'function') {
+      vrm.scene.traverse((obj: any) => {
+        if (!obj?.morphTargetDictionary || !obj?.morphTargetInfluences) return;
+        for (const key of TRACKED_FACIAL_FEATURE_MORPHS) {
+          const idx = obj.morphTargetDictionary[key];
+          if (typeof idx === 'number' && obj.morphTargetInfluences[idx] !== undefined) {
+            obj.morphTargetInfluences[idx] = facialMorphWeights[key] ?? 0;
+          }
+        }
+      });
+    }
     order.push('vrm.update');
 
     this.lastExecutionOrder = order;
@@ -1216,9 +1893,15 @@ export class VrmMotionController {
       chestPitchDeg: breathingResult.chestPitchDeg,
       shoulderElevDeg: THREE.MathUtils.RAD2DEG * breathingResult.shoulderElevRad,
       vowels: currentVowels,
+      voiceEnergy,
       blinkValue: currentBlink,
-      emotionWeights: currentEmotions,
+      emotionWeights: {
+        ...currentEmotions,
+        relaxed: presetWeights.relaxed,
+      },
+      vrmPresets: { ...presetWeights },
       interviewerState,
+      moodTag: this.emotion.getTargetMood(),
     };
   }
 
@@ -1231,7 +1914,7 @@ export class VrmMotionController {
         yaw: this.smoothedLookAtYaw,
         pitch: this.smoothedLookAtPitch,
       },
-      spinePitchDeg: THREE.MathUtils.RAD2DEG * 0,
+      spinePitchDeg: 0,
       activeEvent: this.activeEvent,
       eventProgress:
         this.eventDuration > 0

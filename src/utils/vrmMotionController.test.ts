@@ -549,3 +549,186 @@ test('States: drives idle, listening (slow nods, sharp gaze), thinking (gaze shi
   });
   assert.equal(tEvaluating.interviewerState, 'Evaluating');
 });
+
+test('Waguri lip-sync: dominant vowel competition activates only matching vowel (aa, ee, ih, oh, ou) without 5-morph collision', () => {
+  const makeFormantFft = (f1Hz: number, f2Hz: number, sampleRate = 44100) => {
+    const fft = new Uint8Array(256); // fftSize = 512 -> 86.13 Hz/bin
+    const binHz = sampleRate / 512;
+    const b1 = Math.round(f1Hz / binHz);
+    const b2 = Math.round(f2Hz / binHz);
+    for (let o = -1; o <= 1; o++) {
+      const k = o === 0 ? 1 : 0.7;
+      if (b1 + o > 0 && b1 + o < fft.length) fft[b1 + o] = Math.round(230 * k);
+      if (b2 + o > 0 && b2 + o < fft.length) fft[b2 + o] = Math.round(210 * k);
+    }
+    return fft;
+  };
+
+  const expectedByVowel: Array<{ id: 'aa' | 'ee' | 'ih' | 'oh' | 'ou'; f1: number; f2: number }> = [
+    { id: 'aa', f1: 800, f2: 1200 },
+    { id: 'ee', f1: 500, f2: 2000 },
+    { id: 'ih', f1: 320, f2: 2300 },
+    { id: 'oh', f1: 500, f2: 850 },
+    { id: 'ou', f1: 320, f2: 900 },
+  ];
+
+  for (const spec of expectedByVowel) {
+    const lipSync = new VrmLipSyncProcessor();
+    const fft = makeFormantFft(spec.f1, spec.f2);
+    let out = lipSync.getVowels();
+    for (let i = 0; i < 20; i++) {
+      out = lipSync.update({ volume: 0.7, freqData: fft, delta: 1 / 60, isSpeaking: true });
+    }
+    assert.ok(out[spec.id] > 0.35, `Expected ${spec.id} dominant > 0.35, got ${JSON.stringify(out)}`);
+    const sumOthers = (Object.keys(out) as Array<keyof typeof out>)
+      .filter((k) => k !== spec.id)
+      .reduce((acc, k) => acc + out[k], 0);
+    assert.ok(sumOthers < 0.05, `Expected other visemes ~0 when ${spec.id} wins, got ${JSON.stringify(out)}`);
+  }
+});
+
+test('Waguri emotions & living behaviors: closed-mouth smile, thinking/curious/excited/playful blends, and touch reactions', () => {
+  const { mockVrm, mixer } = createMockVrmHarness();
+  const camera = new THREE.PerspectiveCamera(36, 1.6, 0.1, 60);
+  camera.position.set(0, 1.42, 2.35);
+
+  const controller = new VrmMotionController();
+
+  // 1. Happy / Encouraging uses 'relaxed' (closed-mouth smile) instead of mouth-opening 'happy' (Fcl_ALL_Joy)
+  let tHappy: any;
+  for (let i = 0; i < 40; i++) {
+    tHappy = controller.stepFrame({
+      vrm: mockVrm,
+      mixer,
+      camera,
+      delta: 1 / 60,
+      elapsed: i / 60,
+      config: DEFAULT_VRM_MOTION_CONFIG,
+      interviewerState: 'Idle',
+      moodTag: 'encouraging',
+    });
+  }
+  assert.ok((tHappy.vrmPresets?.relaxed ?? 0) > 0.5);
+  assert.equal(tHappy.vrmPresets?.happy ?? 0, 0);
+  assert.equal(tHappy.vowels?.aa ?? 0, 0);
+
+  // 2. Excited blends relaxed + surprised; Thinking blends relaxed + sad
+  let tExcited: any;
+  for (let i = 0; i < 40; i++) {
+    tExcited = controller.stepFrame({
+      vrm: mockVrm,
+      mixer,
+      camera,
+      delta: 1 / 60,
+      elapsed: 1 + i / 60,
+      config: DEFAULT_VRM_MOTION_CONFIG,
+      interviewerState: 'Idle',
+      moodTag: 'excited',
+    });
+  }
+  assert.ok((tExcited.vrmPresets?.relaxed ?? 0) > 0.55);
+  assert.ok((tExcited.vrmPresets?.surprised ?? 0) > 0.15);
+
+  let tThinking: any;
+  for (let i = 0; i < 40; i++) {
+    tThinking = controller.stepFrame({
+      vrm: mockVrm,
+      mixer,
+      camera,
+      delta: 1 / 60,
+      elapsed: 2 + i / 60,
+      config: DEFAULT_VRM_MOTION_CONFIG,
+      interviewerState: 'Thinking',
+      moodTag: 'thinking',
+    });
+  }
+  assert.ok((tThinking.vrmPresets?.relaxed ?? 0) > 0.2);
+  assert.ok((tThinking.vrmPresets?.sad ?? 0) > 0.08);
+
+  // 3. Touch reaction (headPat) adds gentle head tilt + relaxed warmth and returns cleanly
+  controller.triggerTouchReaction('headPat');
+  let peakTilt = 0;
+  for (let i = 0; i < 150; i++) {
+    const tPat = controller.stepFrame({
+      vrm: mockVrm,
+      mixer,
+      camera,
+      delta: 1 / 60,
+      elapsed: 3 + i / 60,
+      config: DEFAULT_VRM_MOTION_CONFIG,
+      interviewerState: 'Idle',
+      moodTag: 'neutral',
+    });
+    peakTilt = Math.max(peakTilt, Math.abs(tPat.headEulerDeg.roll));
+  }
+  assert.ok(peakTilt > 3.0, `Expected visible headPat tilt, got ${peakTilt.toFixed(2)} deg`);
+});
+
+test('Calm head stability & expressive upper-face brows/eyes during speech', () => {
+  const { mockVrm, mixer } = createMockVrmHarness();
+  const camera = new THREE.PerspectiveCamera(32, 1.6, 0.1, 60);
+  camera.position.set(0, 1.50, 0.80);
+
+  const controller = new VrmMotionController();
+
+  // 1. Passing gestureTag="nod" continuously across 180 frames must execute only ONE nod and settle to <= 0.05 deg
+  let postNodMaxHead = 0;
+  for (let i = 0; i < 180; i++) {
+    const t = controller.stepFrame({
+      vrm: mockVrm,
+      mixer,
+      camera,
+      delta: 1 / 60,
+      elapsed: i / 60,
+      config: DEFAULT_VRM_MOTION_CONFIG,
+      interviewerState: 'Listening',
+      moodTag: 'encouraging',
+      gestureTag: 'nod',
+    });
+    if (i > 95) {
+      postNodMaxHead = Math.max(postNodMaxHead, t.headAngleFromRestDeg);
+    }
+  }
+  assert.ok(postNodMaxHead < 0.08, `Head should settle dead still after one nod, got ${postNodMaxHead.toFixed(3)} deg`);
+
+  // 2. Speaking with loud voice energy must NOT bob/shake the head
+  let speakMaxHead = 0;
+  for (let i = 0; i < 120; i++) {
+    const t = controller.stepFrame({
+      vrm: mockVrm,
+      mixer,
+      camera,
+      delta: 1 / 60,
+      elapsed: 4 + i / 60,
+      config: DEFAULT_VRM_MOTION_CONFIG,
+      interviewerState: 'Speaking',
+      moodTag: 'surprised',
+      lipSyncVolume: 0.85,
+    });
+    speakMaxHead = Math.max(speakMaxHead, t.headAngleFromRestDeg);
+  }
+  assert.ok(speakMaxHead < 0.08, `Head should stay calm while speaking, got ${speakMaxHead.toFixed(3)} deg`);
+
+  // 3. Eyebrow & eye morphs preserve clear emotion during speech
+  const morphs = controller.emotion.getFacialFeatureMorphs({
+    mouthOpen: 0.6,
+    isSpeaking: true,
+  });
+  assert.ok(morphs.Fcl_BRW_Surprised > 0.4, `Expected brow surprise > 0.4 while speaking, got ${morphs.Fcl_BRW_Surprised}`);
+  assert.ok(morphs.Fcl_EYE_Surprised > 0.3, `Expected eye surprise > 0.3 while speaking, got ${morphs.Fcl_EYE_Surprised}`);
+
+  // 4. Real-voice tilted spectrum (high bass + realistic attenuated F2=2300 Hz for 'ih') still selects 'ih' cleanly
+  const tiltedVoice = new Uint8Array(256); // fftSize = 512, 44100 Hz -> 86.13 Hz/bin
+  tiltedVoice[3] = 240; // ~258 Hz
+  tiltedVoice[4] = 235; // ~344 Hz (F1 for 'ih')
+  tiltedVoice[6] = 100; // ~516 Hz (valley)
+  tiltedVoice[10] = 95; // ~861 Hz (valley)
+  tiltedVoice[26] = 175; // ~2240 Hz (F2 for 'ih', lower amplitude than bass!)
+  tiltedVoice[27] = 180; // ~2325 Hz
+  const lipSync = new VrmLipSyncProcessor();
+  let vOut = lipSync.getVowels();
+  for (let i = 0; i < 15; i++) {
+    vOut = lipSync.update({ volume: 0.65, freqData: tiltedVoice, delta: 1 / 60, isSpeaking: true, sampleRate: 44100 });
+  }
+  assert.ok(vOut.ih > vOut.oh * 2 && vOut.ih > 0.35, `Expected 'ih' to beat 'oh' under vocal rolloff, got ${JSON.stringify(vOut)}`);
+});
