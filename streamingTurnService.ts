@@ -211,7 +211,7 @@ export interface StreamInterviewTurnParams {
     markRateLimited: (key: string, cooldownMs?: number) => void;
     getStatus: () => { configuredKeys: number };
   };
-  getGeminiClient: () => GoogleGenAI | null;
+  getGeminiClient: (exclude?: Set<string>) => GoogleGenAI | null;
   normalizeTurnOutput: (
     parsed: any,
     currentDifficulty: DifficultyLevel,
@@ -264,7 +264,7 @@ Output format (low-latency voice stream):
 1. Immediately write 1-2 short natural spoken sentences reacting to the answer + ONE clear follow-up question. Optional leading [mood:...] or [gesture:...] tag allowed. No markdown/emojis. Write any Hindi in Devanagari, keeping technical terms in English letters.
 2. Output this exact line next:
 ${STREAM_META_DELIMITER}
-3. Right after ${STREAM_META_DELIMITER}, output valid compact JSON:
+3. Right after ${STREAM_META_DELIMITER}, output minimal single-line JSON (keep strengths/improvements to 1 concise 3-6 word item each):
 {"follow_up_question":"...","mood_tag":"neutral|happy|relaxed|excited|playful|curious|encouraging|thinking|concerned|sad|surprised|serious|angry","gesture_tag":"nod|head_tilt|bow|explain|none","score_for_answer":0-100,"technical_score":0-100,"difficulty_next":"Easy|Medium|Hard","topic":"...","strengths":["..."],"improvements":["..."]}`;
 
   const userContent = `Question: ${currentQuestion}\nCandidate Answer: ${candidateAnswer}`;
@@ -297,6 +297,8 @@ ${STREAM_META_DELIMITER}
       ...heuristicBaseline,
       ...(parsedMeta || {}),
       spoken_reply: cleanSpoken || heuristicBaseline.spoken_reply,
+      // Clear heuristic spoken_sentences when live streamed tokens exist so normalizeTurnOutput won't overwrite cleanSpoken.
+      spoken_sentences: cleanSpoken ? undefined : heuristicBaseline.spoken_sentences,
       follow_up_question:
         (parsedMeta?.follow_up_question && String(parsedMeta.follow_up_question).trim()) ||
         extractedQuestion ||
@@ -457,6 +459,34 @@ ${STREAM_META_DELIMITER}
     return null;
   };
 
+  // Helper: race any SDK promise against AbortSignal + timeout (prevents unhandled rejection & hung sockets)
+  const raceWithAbort = <T>(p: Promise<T>, sig: AbortSignal, timeoutMs: number): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      if (sig.aborted) {
+        p.catch(() => {});
+        reject(new Error('Aborted'));
+        return;
+      }
+      const timer = setTimeout(() => reject(new Error('Provider attempt timed out')), timeoutMs);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new Error('Aborted'));
+      };
+      sig.addEventListener('abort', onAbort, { once: true });
+      p.then(
+        (v) => {
+          clearTimeout(timer);
+          sig.removeEventListener('abort', onAbort);
+          resolve(v);
+        },
+        (e) => {
+          clearTimeout(timer);
+          sig.removeEventListener('abort', onAbort);
+          reject(e);
+        }
+      );
+    });
+
   // Helper: Gemini v1beta stream preferring gemini-3-flash-preview across newer keys, fallback gemini-2.5-flash
   const tryGeminiStream = async (
     attemptSig: AbortSignal,
@@ -464,27 +494,34 @@ ${STREAM_META_DELIMITER}
   ): Promise<any | null> => {
     const geminiModels = ['gemini-3-flash-preview', 'gemini-2.5-flash'];
     const triedClients = new Set<object>();
-    for (let keyAttempt = 0; keyAttempt < 2; keyAttempt++) {
+    const excludeKeys = new Set<string>();
+    for (let keyAttempt = 0; keyAttempt < 3; keyAttempt++) {
       if (attemptSig.aborted) return null;
-      const ai = getGeminiClient();
+      const ai = getGeminiClient(excludeKeys);
       if (!ai || triedClients.has(ai)) break;
       triedClients.add(ai);
+      const usedKey = (ai as unknown as { __poolKey?: string }).__poolKey;
+      if (usedKey) excludeKeys.add(usedKey);
 
       for (const model of geminiModels) {
         if (attemptSig.aborted) return null;
         let rawSpoken = '';
         const splitter = new MetaDelimiterStreamSplitter();
         try {
-          const streamResp = await ai.models.generateContentStream({
-            model,
-            contents: userContent,
-            config: {
-              systemInstruction: streamingPrompt,
-              maxOutputTokens: 700,
-              temperature: 0.55,
-              thinkingConfig: { thinkingBudget: 0 },
-            },
-          });
+          const streamResp = await raceWithAbort(
+            ai.models.generateContentStream({
+              model,
+              contents: userContent,
+              config: {
+                systemInstruction: streamingPrompt,
+                maxOutputTokens: 700,
+                temperature: 0.55,
+                thinkingConfig: { thinkingBudget: 0 },
+              },
+            }),
+            attemptSig,
+            4500
+          );
 
           for await (const chunk of streamResp) {
             if (attemptSig.aborted) return null;
@@ -543,14 +580,15 @@ ${STREAM_META_DELIMITER}
 
     const orPromise = (async () => {
       const res = await tryOpenRouterStream(orCtrl.signal, (d) => {
-        if (!winner) {
+        if (!winner && d.trim().length > 0) {
           winner = 'or';
           if (hedgeTimer) clearTimeout(hedgeTimer);
           gemCtrl.abort();
+          startGeminiNow();
         }
         if (winner === 'or') onToken(d);
       });
-      if (!res && !winner) {
+      if (!res) {
         if (hedgeTimer) clearTimeout(hedgeTimer);
         startGeminiNow();
       }
@@ -566,7 +604,7 @@ ${STREAM_META_DELIMITER}
         }
         started = true;
         tryGeminiStream(gemCtrl.signal, (d) => {
-          if (!winner) {
+          if (!winner && d.trim().length > 0) {
             winner = 'gem';
             orCtrl.abort();
           }
@@ -576,15 +614,37 @@ ${STREAM_META_DELIMITER}
       hedgeTimer = setTimeout(startGeminiNow, 2000);
     });
 
+    const awaitFirstNonNull = (tasks: Promise<any | null>[]) =>
+      new Promise<any | null>((resolve) => {
+        let settled = 0;
+        let resolved = false;
+        for (const p of tasks) {
+          Promise.resolve(p).then(
+            (val) => {
+              settled++;
+              if (!resolved && val) {
+                resolved = true;
+                resolve(val);
+              } else if (!resolved && settled === tasks.length) {
+                resolve(null);
+              }
+            },
+            () => {
+              settled++;
+              if (!resolved && settled === tasks.length) {
+                resolve(null);
+              }
+            }
+          );
+        }
+      });
+
     try {
-      const [orRes, gemRes] = await Promise.all([orPromise, gemTriggerPromise]);
+      const raceRes = await awaitFirstNonNull([orPromise, gemTriggerPromise]);
       if (hedgeTimer) clearTimeout(hedgeTimer);
       signal?.removeEventListener('abort', linkParentAbort);
       if (signal?.aborted) throw new Error('Stream aborted');
-      if (winner === 'or' && orRes) return orRes;
-      if (winner === 'gem' && gemRes) return gemRes;
-      if (orRes) return orRes;
-      if (gemRes) return gemRes;
+      if (raceRes) return raceRes;
     } catch (err) {
       if (hedgeTimer) clearTimeout(hedgeTimer);
       signal?.removeEventListener('abort', linkParentAbort);

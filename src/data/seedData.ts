@@ -63,6 +63,8 @@ export interface QABreakdownItem {
   technicalScore: number;
   wpm: number;
   fillerCount: number;
+  fillerBreakdown?: Record<string, number>;
+  longPauses?: number;
   durationSeconds: number;
   moodTag: MoodTag;
   gestureTag: GestureTag;

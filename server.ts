@@ -111,12 +111,12 @@ const geminiKeyPool = new ApiKeyPool(
 const ttsOrchestrator = createTtsOrchestrator();
 const ttsFillerCache = createFillerCache(ttsOrchestrator);
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = geminiKeyPool.getNextKey();
+function getGeminiClient(exclude?: Set<string>): GoogleGenAI | null {
+  const apiKey = geminiKeyPool.getNextKey(exclude);
   if (!apiKey) {
     return null;
   }
-  return new GoogleGenAI({
+  const client = new GoogleGenAI({
     apiKey,
     httpOptions: {
       apiVersion: 'v1beta',
@@ -125,6 +125,133 @@ function getGeminiClient(): GoogleGenAI | null {
       },
     },
   });
+  (client as unknown as { __poolKey?: string }).__poolKey = apiKey;
+  return client;
+}
+
+async function callKeyPoolChat(params: {
+  systemPrompt: string;
+  userPrompt: string;
+  jsonMode?: boolean;
+  maxTokens?: number;
+  temperature?: number;
+  timeoutMs?: number;
+}): Promise<string | null> {
+  const triedLlmKeys = new Set<string>();
+  const maxPoolAttempts = Math.min(2, Math.max(1, keyPool.getStatus().configuredKeys));
+  for (let attempt = 0; attempt < maxPoolAttempts; attempt++) {
+    const poolKey = keyPool.getNextKey(triedLlmKeys);
+    if (!poolKey) break;
+    triedLlmKeys.add(poolKey);
+    try {
+      const resp = await fetch(`${keyPool.baseUrl.replace(/\/$/, '')}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${poolKey}`,
+        },
+        body: JSON.stringify({
+          model: keyPool.model,
+          ...(keyPool.baseUrl.includes('openrouter.ai') ? { reasoning: { effort: 'low', exclude: true } } : {}),
+          max_tokens: params.maxTokens ?? 900,
+          temperature: params.temperature ?? 0.5,
+          ...(params.jsonMode ? { response_format: { type: 'json_object' } } : {}),
+          messages: [
+            { role: 'system', content: params.systemPrompt },
+            { role: 'user', content: params.userPrompt },
+          ],
+        }),
+        signal: AbortSignal.timeout(params.timeoutMs ?? 8000),
+      });
+      if (
+        resp.status === 429 ||
+        resp.status >= 500 ||
+        resp.status === 401 ||
+        resp.status === 402 ||
+        resp.status === 403
+      ) {
+        keyPool.markRateLimited(poolKey, resp.status === 429 ? 60_000 : 120_000);
+        continue;
+      }
+      if (resp.ok) {
+        const data = (await resp.json()) as any;
+        const content = data?.choices?.[0]?.message?.content;
+        if (typeof content === 'string' && content.trim()) {
+          return content.trim();
+        }
+      }
+    } catch (err) {
+      keyPool.markRateLimited(poolKey, 20_000);
+      console.warn('KeyPool helper attempt failed, rotating:', err);
+    }
+  }
+  return null;
+}
+
+function buildStarterCodeFromArgTypes(
+  argTypes: string[],
+  topic: string
+): Record<SupportedCodeLanguage, string> {
+  const safeTypes = argTypes.length > 0 ? argTypes : ['int[]'];
+  const pyArgs = safeTypes.map((_, i) => (i === 0 ? 'data' : `arg${i}`)).join(', ');
+  const jsArgs = pyArgs;
+  const cppParams = safeTypes
+    .map((t, i) => {
+      const name = i === 0 ? 'data' : `arg${i}`;
+      if (t === 'int[]') return `vector<int>& ${name}`;
+      if (t === 'int[][]') return `vector<vector<int>>& ${name}`;
+      if (t === 'string') return `string ${name}`;
+      if (t === 'string[]') return `vector<string>& ${name}`;
+      if (t === 'double') return `double ${name}`;
+      if (t === 'long') return `long long ${name}`;
+      return `int ${name}`;
+    })
+    .join(', ');
+  const javaParams = safeTypes
+    .map((t, i) => {
+      const name = i === 0 ? 'data' : `arg${i}`;
+      if (t === 'int[]') return `int[] ${name}`;
+      if (t === 'int[][]') return `int[][] ${name}`;
+      if (t === 'string') return `String ${name}`;
+      if (t === 'string[]') return `String[] ${name}`;
+      if (t === 'double') return `double ${name}`;
+      if (t === 'long') return `long ${name}`;
+      return `int ${name}`;
+    })
+    .join(', ');
+  const cParams = safeTypes
+    .map((t, i) => {
+      const name = i === 0 ? 'data' : `arg${i}`;
+      if (t === 'int[]') return `const int* ${name}, int n${i === 0 ? '' : i}`;
+      if (t === 'string') return `const char* ${name}`;
+      if (t === 'double') return `double ${name}`;
+      if (t === 'long') return `long long ${name}`;
+      return `int ${name}`;
+    })
+    .join(', ');
+
+  return {
+    python: `def solve(${pyArgs}):\n    # Implement your ${topic} solution here\n    return 0\n`,
+    javascript: `function solve(${jsArgs}) {\n  // Implement your ${topic} solution here\n  return 0;\n}\n`,
+    cpp: `#include <vector>\n#include <string>\nusing namespace std;\n\nint solve(${cppParams}) {\n    return 0;\n}\n`,
+    java: `import java.util.*;\n\npublic class Solution {\n    public static int solve(${javaParams}) {\n        return 0;\n    }\n}\n`,
+    c: `int solve(${cParams}) {\n    return 0;\n}\n`,
+  };
+}
+
+async function getAuthenticatedUserId(req: express.Request): Promise<string | null> {
+  if (!supabase) return null;
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+  try {
+    const { data, error } = await supabase.auth.getUser(token);
+    if (error || !data?.user?.id) return null;
+    return data.user.id;
+  } catch {
+    return null;
+  }
 }
 
 // ============================================================================
@@ -673,8 +800,12 @@ async function startServer() {
             optimalSpaceComplexity: row.optimal_space_complexity || 'O(1)',
             referenceSolutionSummary: row.reference_solution_summary || '',
           }));
-          questionBank = mapped.filter((q: any) => !q.starterCode?.python);
-          codingProblems = mapped.filter((q: any) => q.starterCode?.python);
+          questionBank = mapped.filter(
+            (q: any) => !(q.starterCode && Object.keys(q.starterCode).length > 0)
+          );
+          codingProblems = mapped.filter(
+            (q: any) => Boolean(q.starterCode && Object.keys(q.starterCode).length > 0)
+          );
         }
       } catch (err) {
         console.warn('Supabase question_bank read failed, using seed store:', err);
@@ -690,15 +821,74 @@ async function startServer() {
   // --- Generate New Original Coding Problem via AI ---
   app.post('/api/coding/generate-problem', async (req, res) => {
     const { topic = 'Arrays & Hashing', difficulty = 'Medium' } = req.body || {};
+    const problemPrompt = `Create an original DSA coding interview problem on topic "${topic}" with difficulty "${difficulty}". Do not copy LeetCode verbatim; design a fresh engineering scenario.
+STRICT test case convention: each test case "input" contains ONE argument per line, formatted as JSON literals (arrays like [1,2,3], strings quoted like "abc", bare integers). The candidate's solve(...) function receives those parsed arguments in order and its return value is compared to expectedOutput as compact JSON.
+Also declare argTypes: the ordered type list of solve() arguments using only these strings: "int", "long", "double", "string", "int[]", "int[][]", "string[]". Provide starterCode in python, javascript, cpp, java, and c where every language defines a function named solve matching argTypes.
+For C, when an argument is "int[]", the C signature must be (const int* arr, int n, <rest>).`;
+
+    const buildProblemFromParsed = (parsed: any): CodingProblem | null => {
+      if (!parsed?.title || !Array.isArray(parsed.testCases) || parsed.testCases.length === 0) {
+        return null;
+      }
+      const validTypes = new Set(['int', 'long', 'double', 'string', 'int[]', 'int[][]', 'string[]']);
+      const argTypes: string[] =
+        Array.isArray(parsed.argTypes) && parsed.argTypes.length > 0
+          ? parsed.argTypes.filter((t: unknown) => typeof t === 'string' && validTypes.has(t))
+          : [];
+      const fallbackStarter = buildStarterCodeFromArgTypes(argTypes, topic);
+      const rawStarter = parsed.starterCode || {};
+      return {
+        id: `prob-gen-${Date.now()}`,
+        title: parsed.title,
+        topic: parsed.topic || topic,
+        difficulty: (parsed.difficulty as DifficultyLevel) || difficulty,
+        description: parsed.description || `Solve the ${topic} engineering challenge.`,
+        constraints:
+          Array.isArray(parsed.constraints) && parsed.constraints.length > 0
+            ? parsed.constraints
+            : ['1 <= n <= 10^5'],
+        examples: Array.isArray(parsed.examples) ? parsed.examples : [],
+        testCases: parsed.testCases.map((tc: any, i: number) => ({
+          id: tc.id || `tc-gen-${i + 1}`,
+          input: String(tc.input ?? ''),
+          expectedOutput: String(tc.expectedOutput ?? ''),
+        })),
+        argTypes: argTypes.length > 0 ? argTypes : undefined,
+        optimalTimeComplexity: parsed.optimalTimeComplexity || 'O(n)',
+        optimalSpaceComplexity: parsed.optimalSpaceComplexity || 'O(n)',
+        referenceSolutionSummary:
+          parsed.referenceSolutionSummary || 'Hash map / two-pointer linear scan.',
+        starterCode: {
+          python:
+            typeof rawStarter.python === 'string' && rawStarter.python.includes('solve')
+              ? rawStarter.python
+              : fallbackStarter.python,
+          javascript:
+            typeof rawStarter.javascript === 'string' && rawStarter.javascript.includes('solve')
+              ? rawStarter.javascript
+              : fallbackStarter.javascript,
+          cpp:
+            typeof rawStarter.cpp === 'string' && rawStarter.cpp.includes('solve')
+              ? rawStarter.cpp
+              : fallbackStarter.cpp,
+          java:
+            typeof rawStarter.java === 'string' && rawStarter.java.includes('solve')
+              ? rawStarter.java
+              : fallbackStarter.java,
+          c:
+            typeof rawStarter.c === 'string' && rawStarter.c.includes('solve')
+              ? rawStarter.c
+              : fallbackStarter.c,
+        },
+      };
+    };
+
     const ai = getGeminiClient();
     if (ai) {
       try {
         const response = await ai.models.generateContent({
           model: 'gemini-2.5-flash',
-          contents: `Create an original DSA coding interview problem on topic "${topic}" with difficulty "${difficulty}". Do not copy LeetCode verbatim; design a fresh engineering scenario.
-STRICT test case convention: each test case "input" contains ONE argument per line, formatted as JSON literals (arrays like [1,2,3], strings quoted like "abc", bare integers). The candidate's solve(...) function receives those parsed arguments in order and its return value is compared to expectedOutput as compact JSON.
-Also declare argTypes: the ordered type list of solve() arguments using only these strings: "int", "long", "double", "string", "int[]", "int[][]", "string[]". Provide starter code in python, javascript, cpp, java, and c where every language defines a function named solve.
-For C, when the first argument is an array type, the C signature must be (const int* arr, int n, <rest>) i.e. pointer followed by length.`,
+          contents: problemPrompt,
           config: {
             responseMimeType: 'application/json',
             responseSchema: {
@@ -737,6 +927,17 @@ For C, when the first argument is an array type, the C signature must be (const 
                     required: ['id', 'input', 'expectedOutput'],
                   },
                 },
+                starterCode: {
+                  type: Type.OBJECT,
+                  properties: {
+                    python: { type: Type.STRING },
+                    javascript: { type: Type.STRING },
+                    cpp: { type: Type.STRING },
+                    java: { type: Type.STRING },
+                    c: { type: Type.STRING },
+                  },
+                  required: ['python', 'javascript', 'cpp', 'java', 'c'],
+                },
               },
               required: [
                 'title',
@@ -750,49 +951,47 @@ For C, when the first argument is an array type, the C signature must be (const 
                 'constraints',
                 'examples',
                 'testCases',
+                'starterCode',
               ],
             },
           },
         });
         const parsed = JSON.parse((response.text ?? '{}').trim());
-        if (parsed.title) {
-          const newProb: CodingProblem = {
-            id: `prob-gen-${Date.now()}`,
-            title: parsed.title,
-            topic: parsed.topic || topic,
-            difficulty: (parsed.difficulty as DifficultyLevel) || difficulty,
-            description: parsed.description,
-            constraints: parsed.constraints || ['1 <= n <= 10^5'],
-            examples: parsed.examples || [],
-            testCases: parsed.testCases || [],
-            argTypes:
-              Array.isArray(parsed.argTypes) && parsed.argTypes.length > 0
-                ? parsed.argTypes
-                : undefined,
-            optimalTimeComplexity: parsed.optimalTimeComplexity || 'O(n)',
-            optimalSpaceComplexity: parsed.optimalSpaceComplexity || 'O(n)',
-            referenceSolutionSummary:
-              parsed.referenceSolutionSummary || 'Hash map / two-pointer linear scan.',
-            starterCode: {
-              python: `def solve(data):\n    # Implement your ${topic} solution here\n    return data\n`,
-              javascript: `function solve(data) {\n  // Implement your ${topic} solution here\n  return data;\n}\n`,
-              cpp: `#include <vector>\nusing namespace std;\n\nint solve(vector<int>& data) {\n    return 0;\n}\n`,
-              java: `import java.util.*;\n\npublic class Solution {\n    public static int solve(int[] data) {\n        return 0;\n    }\n}\n`,
-              c: `int solve(const int* data, int n) {\n    return 0;\n}\n`,
-            },
-          };
+        const newProb = buildProblemFromParsed(parsed);
+        if (newProb) {
           memoryStore.codingProblems.unshift(newProb);
           return res.json(newProb);
         }
       } catch (err) {
-        console.warn('Fallback on custom problem generation:', err);
+        console.warn('Gemini custom problem generation fallback:', err);
+      }
+    }
+
+    // Try KeyPool LLM if Gemini wasn't available or failed
+    const keyPoolJson = await callKeyPoolChat({
+      systemPrompt:
+        'Return strict JSON with keys: title, topic, difficulty, description, argTypes, optimalTimeComplexity, optimalSpaceComplexity, referenceSolutionSummary, constraints, examples, testCases, starterCode ({python, javascript, cpp, java, c}).',
+      userPrompt: problemPrompt,
+      jsonMode: true,
+      maxTokens: 1600,
+    });
+    if (keyPoolJson) {
+      try {
+        const parsed = JSON.parse(keyPoolJson);
+        const newProb = buildProblemFromParsed(parsed);
+        if (newProb) {
+          memoryStore.codingProblems.unshift(newProb);
+          return res.json(newProb);
+        }
+      } catch {
+        /* fall through to deterministic generator */
       }
     }
 
     // Fallback generated problem
     const fallbackProb: CodingProblem = {
       id: `prob-gen-${Date.now()}`,
-      title: `${ memoryStore.codingProblems.length + 1 }. Rate-Limiter Sliding Window Counter (${topic})`,
+      title: `${memoryStore.codingProblems.length + 1}. Rate-Limiter Sliding Window Counter (${topic})`,
       topic,
       difficulty: difficulty as DifficultyLevel,
       description:
@@ -809,6 +1008,7 @@ For C, when the first argument is an array type, the C signature must be (const 
         { id: 'tc-g1', input: '[100,200,350,900]\n300', expectedOutput: '3' },
         { id: 'tc-g2', input: '[10,20,30,40]\n15', expectedOutput: '2' },
       ],
+      argTypes: ['int[]', 'int'],
       optimalTimeComplexity: 'O(n)',
       optimalSpaceComplexity: 'O(1)',
       referenceSolutionSummary:
@@ -1177,6 +1377,21 @@ For C, when the first argument is an array type, the C signature must be (const 
       }
     }
 
+    const keyPoolEval = await callKeyPoolChat({
+      systemPrompt:
+        'You are a Principal Coding Interviewer evaluating both the candidate’s code implementation and their spoken approach explanation. Return strict JSON with keys: overallCodeScore (int), logicScore (int), verbalExplanationScore (int), detectedTimeComplexity (string), detectedSpaceComplexity (string), summaryFeedback (string), strengths (string[]), improvements (string[]).',
+      userPrompt: `Problem: ${problem.title}\nOptimal Complexity: Time ${problem.optimalTimeComplexity}, Space ${problem.optimalSpaceComplexity}\nCandidate Language: ${language}\nTest Cases Passed: ${passedCount}/${totalCount}\nCandidate Verbal Approach Explanation (STT): "${verbalApproach}"\nCandidate Code:\n${code}`,
+      jsonMode: true,
+      maxTokens: 700,
+    });
+    if (keyPoolEval) {
+      try {
+        return res.json(JSON.parse(keyPoolEval));
+      } catch {
+        /* fall through to deterministic scoring */
+      }
+    }
+
     const passRatio = totalCount > 0 ? passedCount / totalCount : 1;
     const hasVerbal = verbalApproach.trim().split(/\s+/).filter(Boolean).length >= 8;
     const logicScore = Math.round(passRatio * 92);
@@ -1203,7 +1418,49 @@ For C, when the first argument is an array type, the C signature must be (const 
   });
 
   // --- Reports & History Endpoints ---
-  app.get('/api/reports', async (_req, res) => {
+  app.get('/api/reports', async (req, res) => {
+    const verifiedUserId = await getAuthenticatedUserId(req);
+    if (supabase && verifiedUserId) {
+      try {
+        const { data, error } = await supabase
+          .from('reports')
+          .select('*, interview_sessions(mode, sub_topic, current_difficulty, persona_id)')
+          .eq('user_id', verifiedUserId)
+          .order('created_at', { ascending: false })
+          .limit(30);
+
+        if (!error && Array.isArray(data) && data.length > 0) {
+          const mapped: InterviewReportRecord[] = data.map((row: any) => {
+            const sess = Array.isArray(row.interview_sessions)
+              ? row.interview_sessions[0]
+              : row.interview_sessions;
+            const persona = memoryStore.personas.find((p) => p.id === sess?.persona_id);
+            return {
+              id: row.id,
+              sessionId: row.session_id,
+              createdAt: row.created_at,
+              mode: sess?.mode || 'Technical',
+              subTopic: sess?.sub_topic || 'Engineering',
+              difficulty: sess?.current_difficulty || 'Medium',
+              personaId: sess?.persona_id || 'persona-kenji-tech',
+              personaName: persona?.name || 'AI Interviewer',
+              overallScore: row.overall_score,
+              categoryScores: row.category_scores,
+              voiceSummary: row.voice_summary,
+              presentationSummary: row.presentation_summary,
+              codingSubmission: row.coding_summary || undefined,
+              strongestAnswerSummary: row.strongest_answer,
+              weakestAnswerSummary: row.weakest_answer,
+              actionableImprovements: row.actionable_improvements || [],
+              qaBreakdown: row.qa_breakdown || [],
+            };
+          });
+          return res.json(mapped);
+        }
+      } catch (err) {
+        console.warn('Supabase reports read failed, falling back to memory store:', err);
+      }
+    }
     res.json(memoryStore.reports);
   });
 
@@ -1217,13 +1474,26 @@ For C, when the first argument is an array type, the C signature must be (const 
     memoryStore.reports = memoryStore.reports.filter((r) => r.id !== newReport.id);
     memoryStore.reports.unshift(newReport);
 
-    if (supabase && req.body?.userId && !String(req.body.userId).includes('guest')) {
+    const verifiedUserId = (await getAuthenticatedUserId(req)) || req.body?.userId;
+    if (supabase && verifiedUserId && !String(verifiedUserId).includes('guest')) {
       try {
+        // Ensure profiles row exists before inserting session (FK requirement)
+        await supabase
+          .from('profiles')
+          .upsert(
+            {
+              id: verifiedUserId,
+              email: req.body?.userEmail || 'candidate@interviewx.local',
+              full_name: req.body?.userName || 'Candidate',
+            },
+            { onConflict: 'id', ignoreDuplicates: true }
+          );
+
         // 1) Ensure a completed interview_sessions row exists for this report
         const { data: sessionRow, error: sessionErr } = await supabase
           .from('interview_sessions')
           .insert({
-            user_id: req.body.userId,
+            user_id: verifiedUserId,
             persona_id: newReport.personaId,
             mode: newReport.mode,
             sub_topic: newReport.subTopic,
@@ -1240,7 +1510,7 @@ For C, when the first argument is an array type, the C signature must be (const 
         // 2) Persist the full report (RLS: user owns it via user_id)
         const { error: reportErr } = await supabase.from('reports').insert({
           session_id: sessionRow.id,
-          user_id: req.body.userId,
+          user_id: verifiedUserId,
           overall_score: newReport.overallScore,
           category_scores: newReport.categoryScores,
           voice_summary: newReport.voiceSummary,
@@ -1255,7 +1525,7 @@ For C, when the first argument is an array type, the C signature must be (const 
 
         // 3) Progress history entry for longitudinal tracking + weak-topic memory
         await supabase.from('progress_history').insert({
-          user_id: req.body.userId,
+          user_id: verifiedUserId,
           session_id: sessionRow.id,
           mode: newReport.mode,
           topic: newReport.subTopic,
@@ -1321,6 +1591,24 @@ For C, when the first argument is an array type, the C signature must be (const 
       } catch (err) {
         console.warn('Coach chat fallback:', err);
       }
+    }
+
+    const historyText = (history as any[])
+      .slice(-6)
+      .map((m: any) => `${m.role === 'assistant' ? 'Coach' : 'Candidate'}: ${m.text}`)
+      .join('\n');
+    const keyPoolReply = await callKeyPoolChat({
+      systemPrompt:
+        'You are the InterviewX AI Principal Career & Systems Coach. Provide concrete, technically rigorous interview advice, STAR behavioral rewrites, system design trade-offs, and company-specific preparation.',
+      userPrompt: historyText ? `${historyText}\nCandidate: ${message}` : message,
+      maxTokens: 900,
+    });
+    if (keyPoolReply) {
+      return res.json({
+        reply: keyPoolReply,
+        sources: [],
+        thinkingMode: useHighThinking ? 'HIGH' : 'STANDARD',
+      });
     }
 
     res.json({

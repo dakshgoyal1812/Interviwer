@@ -26,6 +26,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { DifficultyLevel, InterviewMode } from '../utils/interviewRules';
+import { apiFetch } from '../lib/api';
 import {
   SEED_QUESTION_BANK,
   SEED_CODING_PROBLEMS,
@@ -34,6 +35,13 @@ import {
   InterviewReportRecord,
   QABreakdownItem,
 } from '../data/seedData';
+
+function formatLocalIsoDate(d: Date): string {
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
 
 export interface PracticeSubmission {
   id: string;
@@ -60,6 +68,7 @@ interface LeetCodeProfileViewProps {
   reports?: InterviewReportRecord[];
   sessionTurns?: QABreakdownItem[];
   askedQuestions?: string[];
+  questionBank?: QuestionBankItem[];
   codingProblems?: CodingProblem[];
   onStartConfiguredInterview?: (
     mode: InterviewMode,
@@ -197,13 +206,14 @@ const INITIAL_BASE_SUBMISSIONS: PracticeSubmission[] = [
 ];
 
 export function LeetCodeProfileView({
-  candidateName = 'Daksh Goyal',
-  candidateEmail = 'daksh@example.com',
-  targetRole = 'Software Engineer & Algorithm Specialist',
+  candidateName = 'Candidate',
+  candidateEmail = 'candidate@local',
+  targetRole = 'Software Engineer',
   onUpdateCandidateName,
   reports = [],
   sessionTurns = [],
   askedQuestions = [],
+  questionBank = SEED_QUESTION_BANK,
   codingProblems = SEED_CODING_PROBLEMS,
   onStartConfiguredInterview,
   go,
@@ -214,7 +224,7 @@ export function LeetCodeProfileView({
 
   // Tab Selection
   const [activeTab, setActiveTab] = useState<
-    'Recent AC' | 'Interviewer Questions' | 'Practice Setup' | 'Solutions' | 'Badges'
+    'Recent AC' | 'Interviewer Questions' | 'Practice Setup'
   >('Practice Setup');
 
   // Interactive Practice Setup Inputs (Candidate requested)
@@ -255,7 +265,7 @@ export function LeetCodeProfileView({
     }
   }, [localSubmissions]);
 
-  // Aggregate all submissions: localSubmissions + current sessionTurns + reports
+  // Aggregate all submissions: localSubmissions + current sessionTurns + completed reports
   const allSubmissions = useMemo(() => {
     const list = [...localSubmissions];
 
@@ -273,8 +283,8 @@ export function LeetCodeProfileView({
           interviewerName: 'AI Interviewer',
           candidateAnswer: turn.candidateAnswer,
           feedback: turn.interviewerFeedback,
-          score: turn.score || 85,
-          status: 'Accepted',
+          score: turn.score || 76,
+          status: (turn.score || 76) >= 65 ? 'Accepted' : 'Needs Review',
           timestamp: new Date().toISOString(),
           runtime: `${turn.durationSeconds || 60}s Verbal`,
           lang: 'Spoken / Audio STT',
@@ -282,64 +292,116 @@ export function LeetCodeProfileView({
       }
     });
 
+    // Include completed interview reports & coding submissions
+    reports.forEach((rep) => {
+      if (rep.codingSubmission) {
+        const codeId = `rep-code-${rep.id}`;
+        if (!list.some((s) => s.id === codeId)) {
+          list.push({
+            id: codeId,
+            title: rep.codingSubmission.problemTitle,
+            topic: rep.subTopic,
+            difficulty: rep.difficulty,
+            type: 'Coding',
+            questionText: rep.codingSubmission.problemTitle,
+            interviewerName: rep.personaName,
+            candidateAnswer: rep.codingSubmission.verbalApproachTranscript,
+            feedback: rep.codingSubmission.complexityEvaluation,
+            score: rep.codingSubmission.aiCodeScore,
+            status:
+              rep.codingSubmission.passedTests === rep.codingSubmission.totalTests
+                ? 'Accepted'
+                : 'Needs Review',
+            timestamp: rep.createdAt,
+            runtime: `${rep.codingSubmission.passedTests}/${rep.codingSubmission.totalTests} tests`,
+            lang: rep.codingSubmission.language,
+          });
+        }
+      }
+      rep.qaBreakdown?.forEach((qa) => {
+        const qaId = `rep-qa-${rep.id}-${qa.id}`;
+        if (!list.some((s) => s.id === qaId || s.id === qa.id)) {
+          list.push({
+            id: qaId,
+            title: `${qa.topic}: ${qa.questionText.slice(0, 48)}`,
+            topic: qa.topic,
+            difficulty: qa.difficulty,
+            type: rep.mode,
+            questionText: qa.questionText,
+            interviewerName: rep.personaName,
+            candidateAnswer: qa.candidateAnswer,
+            feedback: qa.interviewerFeedback,
+            score: qa.score,
+            status: qa.score >= 65 ? 'Accepted' : 'Needs Review',
+            timestamp: rep.createdAt,
+            runtime: `${qa.durationSeconds || 60}s Verbal`,
+            lang: rep.mode === 'DSA' ? 'Python3' : 'Verbal / System',
+          });
+        }
+      });
+    });
+
     return list;
-  }, [localSubmissions, sessionTurns]);
+  }, [localSubmissions, sessionTurns, reports]);
 
-  // Today's Date String: YYYY-MM-DD
-  const todayIso = useMemo(() => {
-    const d = new Date();
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  }, []);
+  // Today's Date String: local YYYY-MM-DD
+  const todayIso = useMemo(() => formatLocalIsoDate(new Date()), []);
 
-  // Today's Practice Stats (User requirement: "तुमने आज कितनी प्रैक्टिस करी")
+  // Today's Practice Stats
   const todaySubmissions = useMemo(() => {
-    return allSubmissions.filter((s) => s.timestamp.startsWith(todayIso));
+    return allSubmissions.filter((s) => formatLocalIsoDate(new Date(s.timestamp)) === todayIso);
   }, [allSubmissions, todayIso]);
 
   const todayQuestionsCount = todaySubmissions.length;
   const todayAvgScore = useMemo(() => {
-    if (todaySubmissions.length === 0) return 92;
+    if (todaySubmissions.length === 0) return 0;
     const sum = todaySubmissions.reduce((acc, s) => acc + s.score, 0);
     return Math.round(sum / todaySubmissions.length);
   }, [todaySubmissions]);
 
-  // Solved Count by Difficulty (Base 9 Easy, 5 Med, 0 Hard + dynamic solves)
-  const easySolved = useMemo(() => {
-    const dynamicEasy = allSubmissions.filter(
-      (s) => s.difficulty === 'Easy' && !s.id.startsWith('sub-base-')
-    ).length;
-    return 9 + dynamicEasy;
-  }, [allSubmissions]);
+  // Solved Count by Difficulty (computed directly from accepted/scored submissions)
+  const easySolved = useMemo(
+    () => allSubmissions.filter((s) => s.difficulty === 'Easy' && s.status === 'Accepted').length,
+    [allSubmissions]
+  );
 
-  const medSolved = useMemo(() => {
-    const dynamicMed = allSubmissions.filter(
-      (s) => s.difficulty === 'Medium' && !s.id.startsWith('sub-base-')
-    ).length;
-    return 5 + dynamicMed;
-  }, [allSubmissions]);
+  const medSolved = useMemo(
+    () => allSubmissions.filter((s) => s.difficulty === 'Medium' && s.status === 'Accepted').length,
+    [allSubmissions]
+  );
 
-  const hardSolved = useMemo(() => {
-    const dynamicHard = allSubmissions.filter(
-      (s) => s.difficulty === 'Hard' && !s.id.startsWith('sub-base-')
-    ).length;
-    return 0 + dynamicHard;
-  }, [allSubmissions]);
+  const hardSolved = useMemo(
+    () => allSubmissions.filter((s) => s.difficulty === 'Hard' && s.status === 'Accepted').length,
+    [allSubmissions]
+  );
 
   const totalSolved = easySolved + medSolved + hardSolved;
-  const totalQuestions = 4110;
-  const easyTotal = 975;
-  const medTotal = 2146;
-  const hardTotal = 989;
+  const totalQuestions = Math.max(questionBank.length + codingProblems.length, totalSolved, 24);
+  const easyTotal = Math.max(
+    questionBank.filter((q) => q.difficulty === 'Easy').length +
+      codingProblems.filter((p) => p.difficulty === 'Easy').length,
+    easySolved,
+    8
+  );
+  const medTotal = Math.max(
+    questionBank.filter((q) => q.difficulty === 'Medium').length +
+      codingProblems.filter((p) => p.difficulty === 'Medium').length,
+    medSolved,
+    10
+  );
+  const hardTotal = Math.max(
+    questionBank.filter((q) => q.difficulty === 'Hard').length +
+      codingProblems.filter((p) => p.difficulty === 'Hard').length,
+    hardSolved,
+    6
+  );
 
   // Filter available questions based on practiceMode & practiceDifficulty
   const filteredQuestions = useMemo(() => {
-    return SEED_QUESTION_BANK.filter(
+    return questionBank.filter(
       (q) => q.mode === practiceMode && q.difficulty === practiceDifficulty
     );
-  }, [practiceMode, practiceDifficulty]);
+  }, [questionBank, practiceMode, practiceDifficulty]);
 
   // Set default selected question when filtered list changes
   useEffect(() => {
@@ -352,9 +414,10 @@ export function LeetCodeProfileView({
     return (
       filteredQuestions.find((q) => q.id === selectedQuestionId) ||
       filteredQuestions[0] ||
+      questionBank[0] ||
       SEED_QUESTION_BANK[0]
     );
-  }, [filteredQuestions, selectedQuestionId]);
+  }, [filteredQuestions, selectedQuestionId, questionBank]);
 
   // Questions Asked by Interviewer (Today & Past)
   const interviewerQuestionsList = useMemo(() => {
@@ -433,38 +496,29 @@ export function LeetCodeProfileView({
     return result;
   }, [askedQuestions, sessionTurns, allSubmissions, reports, todayIso]);
 
-  // 52-Week GitHub / LeetCode Submission Streak Calendar Generation
+  // 52-Week Submission Streak Calendar & Real Streak Calculation (local dates)
   const { streakCalendar, totalSubmissionsInYear, totalActiveDays, maxStreak, currentStreak } =
     useMemo(() => {
       const submissionDatesCount = new Map<string, number>();
 
-      // Populate baseline dates
+      // Seed historical baseline calendar activity
       BASELINE_ACTIVE_DATES.forEach((iso) => {
         submissionDatesCount.set(iso, 2);
       });
-      // Selected peaks from screenshot
-      submissionDatesCount.set('2026-03-27', 4);
-      submissionDatesCount.set('2026-11-09', 4);
 
-      // Add all submissions from memory
+      // Add all recorded submissions using local YYYY-MM-DD
       allSubmissions.forEach((s) => {
-        const dateKey = s.timestamp.split('T')[0];
-        const current = submissionDatesCount.get(dateKey) || 0;
-        submissionDatesCount.set(dateKey, current + 1);
+        const parsed = new Date(s.timestamp);
+        const dateKey = Number.isNaN(parsed.getTime())
+          ? s.timestamp.split('T')[0]
+          : formatLocalIsoDate(parsed);
+        submissionDatesCount.set(dateKey, (submissionDatesCount.get(dateKey) || 0) + 1);
       });
 
-      // Also ensure today has count if questions were practiced today
-      if (todayQuestionsCount > 0) {
-        const cur = submissionDatesCount.get(todayIso) || 0;
-        submissionDatesCount.set(todayIso, Math.max(cur, todayQuestionsCount + 2));
-      } else {
-        // Today has at least 1 practice session active
-        submissionDatesCount.set(todayIso, 2);
-      }
-
-      // Build 53 columns x 7 days
+      // Build 53 columns x 7 days in local time
       const weeks: { date: string; count: number; level: number }[][] = [];
       const today = new Date();
+      today.setHours(12, 0, 0, 0);
       const startDate = new Date(today);
       startDate.setDate(today.getDate() - 364);
       startDate.setDate(startDate.getDate() - startDate.getDay()); // Sunday
@@ -472,11 +526,14 @@ export function LeetCodeProfileView({
       let currentDate = new Date(startDate);
       let totalCount = 0;
       let activeDaysCount = 0;
+      let runningStreak = 0;
+      let longestStreak = 0;
+      const flatDates: { date: string; count: number }[] = [];
 
       for (let w = 0; w < 53; w++) {
         const week: { date: string; count: number; level: number }[] = [];
         for (let d = 0; d < 7; d++) {
-          const iso = currentDate.toISOString().split('T')[0];
+          const iso = formatLocalIsoDate(currentDate);
           const count = submissionDatesCount.get(iso) || 0;
           let level = 0;
           if (count >= 5) level = 4;
@@ -484,9 +541,16 @@ export function LeetCodeProfileView({
           else if (count >= 2) level = 2;
           else if (count >= 1) level = 1;
 
-          if (count > 0) {
-            totalCount += count;
-            activeDaysCount++;
+          if (iso <= todayIso) {
+            flatDates.push({ date: iso, count });
+            if (count > 0) {
+              totalCount += count;
+              activeDaysCount++;
+              runningStreak++;
+              if (runningStreak > longestStreak) longestStreak = runningStreak;
+            } else {
+              runningStreak = 0;
+            }
           }
 
           week.push({ date: iso, count, level });
@@ -495,21 +559,70 @@ export function LeetCodeProfileView({
         weeks.push(week);
       }
 
+      // Compute current active streak ending today (or yesterday if today hasn't started yet)
+      let activeStreak = 0;
+      const todayIdx = flatDates.findIndex((d) => d.date === todayIso);
+      if (todayIdx >= 0) {
+        let cursor = flatDates[todayIdx].count > 0 ? todayIdx : todayIdx - 1;
+        while (cursor >= 0 && flatDates[cursor].count > 0) {
+          activeStreak++;
+          cursor--;
+        }
+      }
+
       return {
         streakCalendar: weeks,
-        totalSubmissionsInYear: Math.max(64, totalCount),
-        totalActiveDays: Math.max(4, activeDaysCount),
-        maxStreak: 5,
-        currentStreak: todayQuestionsCount > 0 ? 5 : 4,
+        totalSubmissionsInYear: totalCount,
+        totalActiveDays: activeDaysCount,
+        maxStreak: Math.max(longestStreak, activeStreak),
+        currentStreak: activeStreak,
       };
-    }, [allSubmissions, todayQuestionsCount, todayIso]);
+    }, [allSubmissions, todayIso]);
 
-  // Submit Quick Practice Answer & Record to Today's Streak
-  const handleQuickSubmitAnswer = () => {
-    if (!quickAnswerInput.trim()) return;
+  // Submit Quick Practice Answer via Real Backend Evaluator & Record to Today's Streak
+  const handleQuickSubmitAnswer = async () => {
+    const trimmed = quickAnswerInput.trim();
+    if (!trimmed || quickAnswerSubmitting) return;
 
     setQuickAnswerSubmitting(true);
-    setTimeout(() => {
+    try {
+      let score = 72;
+      let feedback =
+        'Good start. Expand on concrete complexity bounds, invariants, and failure modes.';
+      try {
+        const resp = await apiFetch('/api/interview/turn', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: practiceMode,
+            subTopic: currentSelectedQuestion.topic,
+            difficulty: practiceDifficulty,
+            personaId: 'persona-kenji-tech',
+            currentQuestion: currentSelectedQuestion.questionText,
+            candidateAnswer: trimmed,
+            askedQuestions: [currentSelectedQuestion.questionText],
+          }),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          if (typeof data?.score_for_answer === 'number') {
+            score = data.score_for_answer;
+          }
+          if (typeof data?.spoken_reply === 'string' && data.spoken_reply.trim()) {
+            feedback = data.spoken_reply.trim();
+          }
+        }
+      } catch {
+        // Honest word/concept fallback if server unreachable
+        const words = trimmed.split(/\s+/).filter(Boolean).length;
+        score = words >= 25 ? 82 : words >= 10 ? 68 : 48;
+        feedback =
+          score >= 70
+            ? 'Clear response recorded locally. Add explicit worst-case bounds and production edge cases for top marks.'
+            : 'Brief response recorded. Aim for a structured explanation covering mechanism, complexity, and edge cases.';
+      }
+
+      const status: PracticeSubmission['status'] = score >= 65 ? 'Accepted' : 'Needs Review';
       const newSub: PracticeSubmission = {
         id: `practice-${Date.now()}`,
         title: `${currentSelectedQuestion.topic}: ${currentSelectedQuestion.questionText.slice(0, 48)}...`,
@@ -517,25 +630,27 @@ export function LeetCodeProfileView({
         difficulty: practiceDifficulty,
         type: practiceMode,
         questionText: currentSelectedQuestion.questionText,
-        interviewerName: 'Interactive Evaluator',
-        candidateAnswer: quickAnswerInput.trim(),
-        feedback:
-          'Excellent structured explanation. Key principles accurately articulated and aligned with production engineering best practices.',
-        score: Math.floor(Math.random() * 11) + 88, // 88 to 98
-        status: 'Accepted',
+        interviewerName: 'InterviewX AI Evaluator',
+        candidateAnswer: trimmed,
+        feedback,
+        score,
+        status,
         timestamp: new Date().toISOString(),
-        runtime: 'Instant Eval',
+        runtime: `Score ${score}/100`,
         lang: practiceMode === 'DSA' ? 'Python3 / Algorithm' : 'System Architecture',
       };
 
       setLocalSubmissions((prev) => [newSub, ...prev]);
       setQuickAnswerInput('');
-      setQuickAnswerSubmitting(false);
       setToastMessage(
-        `🎉 Successfully solved ${practiceDifficulty} question! Today's streak extended to ${currentStreak} days!`
+        status === 'Accepted'
+          ? `Recorded ${practiceDifficulty} practice (${score}/100)! Today's activity updated.`
+          : `Logged ${practiceDifficulty} attempt (${score}/100) for review.`
       );
       setTimeout(() => setToastMessage(null), 5000);
-    }, 600);
+    } finally {
+      setQuickAnswerSubmitting(false);
+    }
   };
 
   // Launch Full Live Interview from Selected Question
@@ -667,12 +782,8 @@ export function LeetCodeProfileView({
           <div className="lg:col-span-4 xl:col-span-3 bg-white border border-slate-200/90 rounded-2xl p-5 flex flex-col justify-between shadow-sm">
             <div>
               <div className="flex items-center gap-4 mb-4">
-                <div className="relative w-16 h-16 rounded-xl overflow-hidden border-2 border-slate-200 shadow-sm shrink-0 bg-slate-100">
-                  <img
-                    src="https://images.unsplash.com/photo-1566492031773-4f4e44671857?auto=format&fit=crop&q=80&w=200&h=200"
-                    alt={candidateName}
-                    className="w-full h-full object-cover"
-                  />
+                <div className="relative w-16 h-16 rounded-xl overflow-hidden border-2 border-[#4079DA]/30 shadow-sm shrink-0 bg-gradient-to-br from-[#152A4C] to-[#4079DA] flex items-center justify-center text-white text-xl font-black">
+                  {(candidateName || 'IX').slice(0, 2).toUpperCase()}
                 </div>
 
                 <div className="flex-1 min-w-0">
@@ -714,25 +825,25 @@ export function LeetCodeProfileView({
                         </button>
                       </div>
                       <p className="text-xs text-slate-500 truncate">
-                        @{candidateName ? candidateName.toLowerCase().replace(/\s+/g, '') : 'dakshgoyal989'}
+                        {candidateEmail || `@${(candidateName || 'candidate').toLowerCase().replace(/\s+/g, '')}`}
                       </p>
-                      <div className="text-xs font-mono text-slate-600 mt-1">
-                        Rank <span className="font-bold text-[#152A4C]">~5,000,000</span>
+                      <div className="text-xs text-slate-600 mt-1 truncate">
+                        Role: <span className="font-bold text-[#152A4C]">{targetRole}</span>
                       </div>
                     </div>
                   )}
                 </div>
               </div>
 
-              {/* Followers Stats */}
+              {/* Activity Summary Row */}
               <div className="flex items-center gap-4 text-xs text-slate-500 pb-4 border-b border-slate-100">
                 <div>
-                  <span className="font-bold text-[#152A4C]">0</span> Following
+                  <span className="font-bold text-[#152A4C]">{reports.length}</span> Interviews
                 </div>
                 <div>
-                  <span className="font-bold text-[#152A4C]">0</span> Followers
+                  <span className="font-bold text-[#152A4C]">{totalSolved}</span> Solved
                 </div>
-                <div className="ml-auto text-[11px] text-emerald-600 font-semibold">Verified Candidate</div>
+                <div className="ml-auto text-[11px] text-emerald-600 font-semibold">Active Profile</div>
               </div>
 
               {/* Action Buttons */}
@@ -802,18 +913,20 @@ export function LeetCodeProfileView({
                 </div>
               </div>
 
-              {/* Languages Solved */}
+              {/* Languages & Modes Practiced */}
               <div className="mt-6 pt-4 border-t border-slate-100">
-                <h3 className="text-xs font-bold text-[#152A4C] uppercase tracking-wider mb-2.5">Languages</h3>
+                <h3 className="text-xs font-bold text-[#152A4C] uppercase tracking-wider mb-2.5">Languages &amp; Tracks</h3>
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-xs bg-slate-50 px-3 py-2 rounded-lg border border-slate-200">
                     <div className="flex items-center gap-2">
                       <span className="w-5 h-5 rounded-full bg-blue-100 text-[#4079DA] font-bold text-[10px] flex items-center justify-center">
                         C
                       </span>
-                      <span className="font-semibold text-[#152A4C]">C</span>
+                      <span className="font-semibold text-[#152A4C]">C / C++</span>
                     </div>
-                    <span className="text-slate-600 font-mono">14 solved</span>
+                    <span className="text-slate-600 font-mono">
+                      {allSubmissions.filter((s) => /\b(c|cpp|c\+\+)\b/i.test(s.lang || '')).length} solved
+                    </span>
                   </div>
                   <div className="flex items-center justify-between text-xs bg-slate-50 px-3 py-2 rounded-lg border border-slate-200">
                     <div className="flex items-center gap-2">
@@ -822,7 +935,20 @@ export function LeetCodeProfileView({
                       </span>
                       <span className="font-semibold text-[#152A4C]">Python3</span>
                     </div>
-                    <span className="text-slate-600 font-mono">{allSubmissions.filter(s => s.lang?.includes('Python')).length || 4} solved</span>
+                    <span className="text-slate-600 font-mono">
+                      {allSubmissions.filter((s) => /python/i.test(s.lang || '')).length} solved
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-xs bg-slate-50 px-3 py-2 rounded-lg border border-slate-200">
+                    <div className="flex items-center gap-2">
+                      <span className="w-5 h-5 rounded-full bg-indigo-100 text-indigo-700 font-bold text-[10px] flex items-center justify-center">
+                        JS
+                      </span>
+                      <span className="font-semibold text-[#152A4C]">JS / Java / Spoken</span>
+                    </div>
+                    <span className="text-slate-600 font-mono">
+                      {allSubmissions.filter((s) => !/\b(c|cpp|c\+\+)\b|python/i.test(s.lang || '')).length} solved
+                    </span>
                   </div>
                 </div>
               </div>
@@ -838,7 +964,9 @@ export function LeetCodeProfileView({
                   <span className="text-xs font-bold uppercase tracking-wider text-[#152A4C]">
                     Solved Problems Breakdown
                   </span>
-                  <span className="text-xs text-slate-500 font-mono">3 Attempting</span>
+                  <span className="text-xs text-slate-500 font-mono">
+                    {allSubmissions.filter((s) => s.status === 'Needs Review').length} To Review
+                  </span>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-center">
@@ -848,45 +976,56 @@ export function LeetCodeProfileView({
                       <svg viewBox="0 0 120 120" className="w-full h-full transform -rotate-90">
                         {/* Background Track */}
                         <circle cx="60" cy="60" r="48" fill="transparent" stroke="#E2E8F0" strokeWidth="8" />
-                        {/* Easy Segment: Emerald */}
-                        <circle
-                          cx="60"
-                          cy="60"
-                          r="48"
-                          fill="transparent"
-                          stroke="#10B981"
-                          strokeWidth="8"
-                          strokeDasharray="301"
-                          strokeDashoffset={301 - (301 * (easySolved / totalQuestions)) * 40}
-                          strokeLinecap="round"
-                        />
-                        {/* Medium Segment: Amber */}
-                        <circle
-                          cx="60"
-                          cy="60"
-                          r="48"
-                          fill="transparent"
-                          stroke="#F59E0B"
-                          strokeWidth="8"
-                          strokeDasharray="301"
-                          strokeDashoffset={301 - (301 * (medSolved / totalQuestions)) * 40}
-                          strokeLinecap="round"
-                          className="opacity-90"
-                        />
-                        {/* Hard Segment: Rose */}
-                        {hardSolved > 0 && (
-                          <circle
-                            cx="60"
-                            cy="60"
-                            r="48"
-                            fill="transparent"
-                            stroke="#EF4444"
-                            strokeWidth="8"
-                            strokeDasharray="301"
-                            strokeDashoffset={301 - (301 * (hardSolved / totalQuestions)) * 40}
-                            strokeLinecap="round"
-                          />
-                        )}
+                        {/* Stacked Easy + Medium + Hard Segments */}
+                        {(() => {
+                          const circ = 2 * Math.PI * 48;
+                          const easyArc = circ * Math.min(1, easySolved / totalQuestions);
+                          const medArc = circ * Math.min(1, medSolved / totalQuestions);
+                          const hardArc = circ * Math.min(1, hardSolved / totalQuestions);
+                          return (
+                            <>
+                              {easySolved > 0 && (
+                                <circle
+                                  cx="60"
+                                  cy="60"
+                                  r="48"
+                                  fill="transparent"
+                                  stroke="#10B981"
+                                  strokeWidth="8"
+                                  strokeDasharray={`${easyArc} ${circ}`}
+                                  strokeDashoffset={0}
+                                  strokeLinecap="round"
+                                />
+                              )}
+                              {medSolved > 0 && (
+                                <circle
+                                  cx="60"
+                                  cy="60"
+                                  r="48"
+                                  fill="transparent"
+                                  stroke="#F59E0B"
+                                  strokeWidth="8"
+                                  strokeDasharray={`${medArc} ${circ}`}
+                                  strokeDashoffset={-easyArc}
+                                  strokeLinecap="round"
+                                />
+                              )}
+                              {hardSolved > 0 && (
+                                <circle
+                                  cx="60"
+                                  cy="60"
+                                  r="48"
+                                  fill="transparent"
+                                  stroke="#EF4444"
+                                  strokeWidth="8"
+                                  strokeDasharray={`${hardArc} ${circ}`}
+                                  strokeDashoffset={-(easyArc + medArc)}
+                                  strokeLinecap="round"
+                                />
+                              )}
+                            </>
+                          );
+                        })()}
                       </svg>
 
                       <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
@@ -916,7 +1055,7 @@ export function LeetCodeProfileView({
                       <div className="w-full bg-slate-200 h-1.5 rounded-full overflow-hidden">
                         <div
                           className="bg-emerald-500 h-full rounded-full transition-all duration-500"
-                          style={{ width: `${Math.min(100, (easySolved / easyTotal) * 100 * 25)}%` }}
+                          style={{ width: `${Math.min(100, Math.round((easySolved / easyTotal) * 100))}%` }}
                         />
                       </div>
                     </div>
@@ -933,7 +1072,7 @@ export function LeetCodeProfileView({
                       <div className="w-full bg-slate-200 h-1.5 rounded-full overflow-hidden">
                         <div
                           className="bg-amber-500 h-full rounded-full transition-all duration-500"
-                          style={{ width: `${Math.min(100, (medSolved / medTotal) * 100 * 35)}%` }}
+                          style={{ width: `${Math.min(100, Math.round((medSolved / medTotal) * 100))}%` }}
                         />
                       </div>
                     </div>
@@ -950,7 +1089,7 @@ export function LeetCodeProfileView({
                       <div className="w-full bg-slate-200 h-1.5 rounded-full overflow-hidden">
                         <div
                           className="bg-rose-500 h-full rounded-full transition-all duration-500"
-                          style={{ width: `${Math.min(100, (hardSolved / hardTotal) * 100 * 50)}%` }}
+                          style={{ width: `${Math.min(100, Math.round((hardSolved / hardTotal) * 100))}%` }}
                         />
                       </div>
                     </div>
@@ -963,14 +1102,16 @@ export function LeetCodeProfileView({
                 <div>
                   <div className="flex items-center justify-between mb-2">
                     <span className="text-xs font-bold uppercase tracking-wider text-[#152A4C]">Badges</span>
-                    <span className="text-xs font-mono text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full font-bold">1 Active</span>
+                    <span className="text-xs font-mono text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full font-bold">
+                      {currentStreak > 0 ? 'Active' : 'Ready'}
+                    </span>
                   </div>
 
                   <div className="flex flex-col items-center justify-center py-3 text-center">
                     <div className="w-18 h-18 rounded-full bg-gradient-to-tr from-[#EBF1FD] to-blue-100 border-2 border-[#4079DA]/30 flex items-center justify-center shadow-sm relative mb-2.5 p-3">
                       <Award className="w-8 h-8 text-[#4079DA]" />
                       <div className="absolute -bottom-1 bg-white text-[9px] font-bold text-[#4079DA] px-2 py-0.5 rounded-full border border-[#4079DA]/30 shadow-2xs">
-                        Nov 2026
+                        {new Date().toLocaleDateString('en-US', { month: 'short', year: 'numeric' })}
                       </div>
                     </div>
 

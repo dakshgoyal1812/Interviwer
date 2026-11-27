@@ -2,96 +2,160 @@
 
 # InterviewX AI
 
-**A production-ready 3D AI interview simulator — HR, Technical & DSA coding rounds with a live VRM interviewer, adaptive difficulty, voice in/out, in-browser presentation analytics, and real sandboxed code execution.**
+**A full-stack 3D AI Interview Simulator for Technical, Behavioral (HR), and DSA Coding Rounds — featuring a live VRM avatar interviewer, low-latency streaming voice & lip-sync, in-browser MediaPipe presentation analytics, isolated sandbox code execution, and Supabase persistence.**
 
-Built on the Waguri VTuber pipeline (VRM loader, procedural blink/gaze/lip-sync, mood-gesture system, KeyPool LLM rotation, Edge TTS, Supabase + Express).
+Built with React 19, TypeScript, Express, Three.js (`@pixiv/three-vrm`), Spline (`@splinetool/runtime`), Monaco Editor, MediaPipe, KeyPool multi-provider LLM/TTS orchestration, and Supabase PostgreSQL + pgvector.
 
 </div>
 
 ---
 
-## What's inside
+## Core Capabilities
 
-| Area | Implementation |
+| Subsystem | Implementation Highlights |
 | --- | --- |
-| **3D Interviewer** | `@pixiv/three-vrm` pipeline, auto-loads `/models/interviewer.vrm`, procedural 12-part fallback rig, interview states (Idle / Listening / Thinking / Speaking / Evaluating) mapped to mood+gesture tags, procedural blink, mouse-driven gaze, Web Audio analyser lip-sync, executive interview room with GLB upload support |
-| **Adaptive engine** | One question at a time, full-conversation context, evaluates relevance + correctness, contextual follow-ups only, dynamic Easy/Medium/Hard escalation, never repeats questions. LLM returns strict JSON per turn: `spoken_reply, mood_tag, gesture_tag, score_for_answer, difficulty_next, topic` |
-| **LLM** | Waguri KeyPool multi-provider rotation (OpenRouter/Groq/any OpenAI-compatible) with per-key 429 cooldown → Gemini fallback → deterministic domain-aware evaluator so the app never breaks without keys |
-| **Voice** | **Edge TTS (`msedge-tts`) primary — keyless**, sentence-level parallel synthesis + sequential streaming playback; Azure Speech → Gemini TTS → browser SpeechSynthesis fallbacks. Browser SpeechRecognition STT with a text-input fallback always available |
-| **Webcam** | Real MediaPipe **FaceLandmarker + PoseLandmarker** (in-browser WASM, frames never leave the device), explicit consent gate, live `camera active` badge, honest "observable presentation indicators" labeling — no confidence/emotion/honesty claims, luminance heuristic fallback offline |
-| **Voice analytics** | WPM, filler words (um/uh/like/actually/basically…), long pauses >2.5s, answer duration, speaking consistency — live, no confidence claims |
-| **Performance meter** | "Estimated Interview Performance Score" 0–100 with configurable weights (default: quality 40 / communication 25 / technical 20 / presentation 15), per-category bars, per-turn delta |
-| **Coding round** | Monaco editor (C, C++, Python, Java, JavaScript), mandatory verbal approach (STT/text), **real execution on Piston → Judge0 → offline heuristic** (never on the app server), per-test-case verdicts, AI logic/complexity/explanation evaluation |
-| **Reports** | Overall + per-category scores, WPM/fillers/pauses, posture indicators, coding performance, strongest/weakest answers, improvements, question-by-question breakdown, **true jsPDF export** + print + JSON |
-| **Auth & data** | Supabase Auth (Google OAuth + email) with guest-mode fallback, RLS on every user table, pgvector-ready `answers.embedding` for weak-topic memory, 9-table schema + one-command seed |
+| **3D Interviewer Studio** | Dual 3D environments: **1-on-1 Video Call Studio** (`Interviewer3DScene.tsx` with `@pixiv/three-vrm`, auto-loading `/interviewer.vrm` & custom `.vrm`/`.glb` upload) and **ULTRAGRID Copenhagen Developer Studio** (`UltraGridStudio3DScene.tsx` via `@splinetool/runtime` with interactive hotspots and floating VRM PiP). |
+| **Waguri Motion & Lip-Sync** | Deterministic `VrmMotionController` pipeline (`mixer -> procedural -> vrm.lookAt -> vrm.update`), single-owner-per-bone guarantees, blinking, camera gaze clamping, discrete gestures (`nod`, `head_tilt`, `bow`, `explain`), 13 conversational moods (`detectConversationalMood`), interactive touch reactions (`headPat`, `shoulderTap`), and zero-latency Web Audio `AnalyserNode` F1×F2 vowel-competition lip-sync (`audioLipSyncBridge.ts`). |
+| **Adaptive Streaming Engine** | Hedged multi-provider streaming turn service (`streamingTurnService.ts`): OpenRouter/OpenAI-compatible KeyPool SSE (2s hedge) racing Gemini (`gemini-3-flash-preview` -> `gemini-2.5-flash`) with deterministic domain-aware fallback, `<<<META_JSON>>>` stream splitting, and dynamic Easy/Medium/Hard difficulty progression. |
+| **Bilingual Streaming TTS** | 4-tier backend TTS orchestrator (`ttsProviders.ts`: OpenRouter Audio -> Fish Audio -> Google Cloud Neural2 -> keyless Microsoft Edge TTS) with `ApiKeyPool` cooldown rotation, sentence-level English/Devanagari Hindi voice switching, `StreamingTtsPlayer` (bounded prefetch <= 2 chunks ahead, 80–150ms natural pauses, cached thinking fillers, instant GainNode barge-in), and browser `SpeechSynthesis` fallback. |
+| **Live Voice & Presentation** | Browser `SpeechRecognition` STT + text input, live WPM / filler words / >2.5s pause analytics (`analyzeVoiceTranscript`), and opt-in in-browser MediaPipe `FaceLandmarker` + `PoseLandmarker` (`WebcamPresentationPanel.tsx`, with luminance fallback) reporting strictly **observable presentation indicators** — frames never leave the device. |
+| **Coding IDE & Sandboxes** | Monaco Editor across **Python, JavaScript, C++, Java, and C**, required verbal approach walkthrough (STT + text), AI problem generation (`POST /api/coding/generate-problem`), and isolated execution via **Piston -> Judge0 CE -> offline heuristic** (`sandboxAdapter.ts`) — candidate code never runs on the app server. |
+| **Analytics, Coach & Reports** | Live Readiness Dashboard (`DashboardView.tsx`), Practice Streak & Question Bank (`LeetCodeProfileView.tsx`), Multi-turn AI Prep Lab with Search Grounding, High Thinking, Diagram Critique & Gemini Live `/live` WebSocket warmup (`AiCoachAndPrepView.tsx`), and full **jsPDF** + Print + JSON report export (`ReportAndHistoryView.tsx`). |
+| **Auth & Persistence** | Supabase Auth (Google OAuth + email/password) + Guest mode (`AuthContext.tsx`), 9-table PostgreSQL schema with Row-Level Security & `pgvector` (`supabase/schema.sql`), plus `localStorage` continuity. |
 
-## Quick start (local, single origin)
+---
 
+## Quick Start (Local Development)
+
+### Prerequisites
+- **Node.js 20+** and **npm**
+
+### 1. Install & Configure
 ```bash
 npm install
-npm run dev        # Express + Vite middleware on http://localhost:8080
+cp .env.example .env
+```
+Fill in whichever keys you have in `.env`. **No external keys are strictly required to run locally**:
+- Without LLM keys: `streamingTurnService.ts` and `server.ts` fall back cleanly to deterministic domain-aware evaluation.
+- Without TTS provider keys: keyless Edge TTS (`msedge-tts`) and browser `SpeechSynthesis` keep voice output working.
+- Without Supabase keys: Guest mode + `localStorage` keep profiles, reports, weights, and streaks functional.
+
+### 2. Optional: Initialize Supabase Database
+1. Create a Supabase project and run [supabase/schema.sql](supabase/schema.sql) in the Supabase SQL Editor.
+2. Put `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `VITE_SUPABASE_URL`, and `VITE_SUPABASE_ANON_KEY` into `.env`.
+3. Seed personas, interview questions, and coding problems:
+   ```bash
+   npm run seed
+   ```
+
+### 3. Start Dev Server
+```bash
+npm run dev
+```
+Open `http://localhost:8080` (or the `PORT` configured in `.env`; defaults to `3000` if `PORT` is unset).
+
+---
+
+## Available Scripts
+
+| Command | Description |
+| --- | --- |
+| `npm run dev` | Starts Express API + WebSocket `/live` + Vite middleware in development mode (`tsx server.ts`). |
+| `npm run build` | Builds the production Vite frontend bundle into `dist/`. |
+| `npm run start` | Runs `tsx server.ts` (set `NODE_ENV=production` to serve `dist/` statically). |
+| `npm run lint` | Runs `tsc --noEmit` across frontend and backend TypeScript files. |
+| `npm test` | Runs all 6 `node:test` suites via `tsx --test`. |
+| `npm run seed` | Upserts personas, question bank, and coding problems into Supabase (`supabase/seed.ts`). |
+
+---
+
+## API Reference (`server.ts`)
+
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/api/status` | `GET` | Health check & configured KeyPool / Gemini / Supabase / Sandbox / TTS provider telemetry. |
+| `/api/personas` | `GET` | Lists interviewer personas from Supabase (`interviewer_personas`) or seed store. |
+| `/api/questions` | `GET` | Returns question bank & coding problems (`?mode=HR\|Technical\|DSA`). |
+| `/api/coding/generate-problem` | `POST` | Generates an original DSA problem with `argTypes`, test cases, and 5-language `starterCode`. |
+| `/api/interview/turn` | `POST` | Non-streaming adaptive turn evaluation (KeyPool -> Gemini -> deterministic fallback). |
+| `/api/interview/turn/stream` | `POST` | Low-latency SSE stream (`token`, `meta`, `done`, `error`) splitting on `<<<META_JSON>>>`. |
+| `/api/tts/voices` | `GET` | Lists public bilingual EN/HI voice presets & TTS provider fallback chain. |
+| `/api/tts/chunk` | `POST` | Synthesizes a single sentence/clause chunk to raw audio bytes (`X-TTS-Provider` header). |
+| `/api/tts/filler` | `GET` | Serves RAM-cached thinking fillers (`en-hmm`, `en-right`, `hi-achha`, `en-achha`). |
+| `/api/tts` | `POST` | Batch sentence-tagged synthesis returning base64 MP3 chunks per sentence. |
+| `/api/code/execute` | `POST` | Executes `solve(...)` test harness remotely via Piston -> Judge0 CE -> offline heuristic. |
+| `/api/code/evaluate` | `POST` | Evaluates code correctness, Big-O complexity, and spoken approach transcript. |
+| `/api/reports` | `GET` / `POST` | Reads or persists interview reports (Supabase RLS for authenticated users + in-memory store). |
+| `/api/coach/chat` | `POST` | Multi-turn AI Prep Coach with optional Google Search Grounding & `ThinkingLevel.HIGH`. |
+| `/api/coach/analyze-image` | `POST` | Multimodal critique for system architecture diagrams and resumes. |
+| `/live` | `WS` | Real-time Gemini Live API bridge (`gemini-2.0-flash-live-001`) with local fallback mode. |
+
+---
+
+## Environment Variables (`.env.example`)
+
+All secret credentials remain **server-side only**. Only public `VITE_*` variables are exposed to the browser:
+
+- **Frontend (public)**: `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, `VITE_API_BASE`
+- **Server Runtime**: `PORT`, `CORS_ORIGINS`
+- **LLM Rotation**: `LLM_API_KEYS` (or `OPENROUTER_API_KEYS` / numbered `*_1..N`), `LLM_BASE_URL`, `LLM_MODEL`, `GEMINI_API_KEY` (or `GEMINI_API_KEYS` / `GEMINI_API_KEY_1..N`)
+- **TTS Pipeline**: `TTS_PROVIDERS` (`openrouter,fishaudio,google,edge`), `TTS_TIMEOUT_MS`, `OPENROUTER_TTS_*`, `FISH_AUDIO_*`, `GOOGLE_CLOUD_TTS_*` / `GOOGLE_TTS_VOICE_*`, `EDGE_TTS_VOICE_*`
+- **Code Sandbox**: `CODE_SANDBOX_PROVIDER` (`piston` | `judge0`), `PISTON_API_URL`, `JUDGE0_API_URL`, `JUDGE0_API_KEY`
+- **Supabase (server)**: `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_ANON_KEY`
+
+---
+
+## Architecture & Repository Layout
+
+```text
+├── server.ts                         # Express API, KeyPool rotation, SSE turn stream, WS /live, Supabase sync
+├── streamingTurnService.ts           # Hedged OpenRouter/Gemini streaming, MetaDelimiterStreamSplitter, filler cache
+├── ttsProviders.ts                   # 4-provider TTS orchestrator, ApiKeyPool, EN/HI voice presets & detection
+├── sandboxAdapter.ts                 # Piston / Judge0 CE / offline heuristic + 5-language test harnesses
+├── supabase/
+│   ├── schema.sql                    # 9 tables + RLS policies + pgvector extension
+│   └── seed.ts                       # Idempotent Supabase seeding script
+├── src/
+│   ├── App.tsx                       # Router, auth guard, live 3D room, state/localStorage/API hydration
+│   ├── auth/AuthContext.tsx          # Supabase OAuth/Email auth + Guest mode + profile persistence
+│   ├── lib/                          # api.ts (VITE_API_BASE wrapper), supabase.ts (browser client)
+│   ├── data/seedData.ts              # Personas, HR/Technical/DSA question bank, coding problems, seed reports
+│   ├── pages/                        # Landing.tsx, AuthPage.tsx, Onboarding.tsx
+│   ├── components/
+│   │   ├── DashboardView.tsx         # KPI cards, score breakdown bar chart, track donut, preset launcher
+│   │   ├── Interviewer3DScene.tsx    # Three.js + VRM loader, studio lighting, OrbitControls, tap reactions
+│   │   ├── UltraGridStudio3DScene.tsx# Spline 3D developer studio + interactive hotspots
+│   │   ├── VrmDebugPanel.tsx         # Live bone/layer toggles, motion sliders, telemetry readout
+│   │   ├── WebcamPresentationPanel.tsx# Opt-in MediaPipe Face+Pose landmarks + luminance fallback
+│   │   ├── CodingEnvironmentView.tsx # Monaco IDE, 5 languages, verbal STT, sandbox runner, AI evaluator
+│   │   ├── ReportAndHistoryView.tsx  # Filterable report history, jsPDF export, print & JSON download
+│   │   ├── AiCoachAndPrepView.tsx    # AI Prep Coach, diagram critique, WS /live voice warmup
+│   │   └── LeetCodeProfileView.tsx   # Practice streak heatmap, quick evaluation, question log
+│   └── utils/
+│       ├── interviewRules.ts         # Voice WPM/filler/pause analysis, presentation rubric, weighted scoring, mood engine
+│       ├── speechChunker.ts          # Incremental clause/sentence chunker, tag sanitizer, Devanagari detector
+│       ├── streamingTtsPlayer.ts     # Web Audio gapless player, prefetch <=2, barge-in, SSE stream parser
+│       ├── audioLipSyncBridge.ts     # Shared AudioContext/AnalyserNode, 85Hz-4kHz RMS & F1xF2 vowel visemes
+│       └── vrmMotionController.ts    # Single-owner bone pipeline, idle stability, blink, breathing, lip-sync
+└── *.test.ts / src/utils/*.test.ts   # Automated unit test suites (node:test via tsx)
 ```
 
-1. Copy `.env.example` → `.env` and fill in what you have. **Nothing is strictly required** — the app degrades gracefully: no LLM keys → deterministic evaluator; no Supabase → local/guest mode; no TTS reachability → browser speech.
-2. (Optional, recommended) Create a free Supabase project, run `supabase/schema.sql` in the SQL editor, then `npm run seed` to load personas + question bank + coding problems.
-3. Open `http://localhost:8080`, sign in with Google/email (once Supabase auth is configured) or continue as guest.
+---
 
-## Deployment (free tiers, no card)
+## Deployment (Render + Vercel)
 
-**Backend → Render** (this repo's `render.yaml`):
-- New Web Service → build `npm install && npm run build`, start `npm run start`
-- Add env vars from `.env.example` (LLM keys, Supabase service key, optional Azure/Judge0)
-- Set `CORS_ORIGINS` to your Vercel URL
+1. **Backend (Render)** — configured via [render.yaml](render.yaml):
+   - Build: `npm install && npm run build`
+   - Start: `npm run start` (with `NODE_ENV=production`)
+   - Set `CORS_ORIGINS` to your Vercel URL and configure your server `.env` secrets.
+2. **Frontend (Vercel)** — configured via [vercel.json](vercel.json):
+   - Build: `npm run build` (`dist/` output, SPA rewrite to `/index.html`)
+   - Set `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY`, and `VITE_API_BASE` pointing to your Render backend.
 
-**Frontend → Vercel** (same repo):
-- Framework: Vite, build `npm run build`, output `dist` (see `vercel.json`)
-- Set **public** env vars only:
-  - `VITE_SUPABASE_URL`, `VITE_SUPABASE_ANON_KEY` (publishable key — safe by design, RLS protects data)
-  - `VITE_API_BASE=https://<your-render-app>.onrender.com`
+---
 
-> The anon/publishable key is *designed* to be public in Supabase's security model — every privileged key (LLM, TTS, sandbox, service role) stays server-side. The frontend talks only to the Express backend for everything else.
+## Honesty & Privacy Guarantees
 
-**Google OAuth:** in Supabase → Authentication → Providers → Google, add your OAuth client and add `https://<vercel-domain>/onboarding` to the redirect list.
-
-**Seed the DB once:** `npm run seed` (uses `SUPABASE_URL` + service key from the backend `.env`).
-
-## Sandbox (code execution) — never on your server
-
-`POST /api/code/execute` ships the candidate's `solve(...)` with a generated per-language test harness to:
-
-1. **Piston** (free hosted, `emkc.org`) — primary
-2. **Judge0 CE** (free CE endpoint or self-hosted on Azure for Students) — fallback
-3. **Offline heuristic** — keeps the interview usable if both are unreachable (clearly labeled in the UI)
-
-Test convention: each test case's `input` holds one JSON-ish argument per line; cases are separated by `---`. The harness compiles once and runs all cases in one sandbox execution. Type metadata (`argTypes`) drives typed C/C++/Java drivers and is inferred automatically otherwise.
-
-## AI-generated problems
-
-`POST /api/coding/generate-problem` creates original problems (never copied from LeetCode, and LeetCode is never called) with harness-compatible test cases, `argTypes`, and starter code in all five languages. Falls back to a deterministic generator without keys.
-
-## Honesty guarantees (per spec)
-
-- Presentation panel is labeled **"observable presentation indicators"** everywhere — it never claims to detect confidence, emotion, honesty, or personality.
-- No raw video/audio is ever stored or transmitted; nothing is recorded.
-- Sandbox provider names are shown in the results panel (`piston`, `judge0`, `offline-heuristic`), so you always know how your code was judged.
-- The performance meter is a transparent, configurable weighted rubric.
-
-## Desktop only
-
-WebGL + MediaPipe + Monaco are tuned for desktop/laptop Chrome/Edge. There is deliberately no mobile support.
-
-## Repo map
-
-```
-server.ts                 Express API: KeyPool, adaptive engine, TTS chain, sandbox proxy, reports
-sandboxAdapter.ts         Piston/Judge0/offline execution + per-language test harness generators
-supabase/schema.sql       9 tables + RLS + pgvector extension
-supabase/seed.ts          One-command seed (personas, question bank, coding problems)
-src/App.tsx               Workspace shell: dashboard, setup, live room, coding, reports, settings
-src/pages/                Landing, Auth (Google/email/guest), Onboarding
-src/auth/AuthContext.tsx  Supabase session + guest mode + profile sync
-src/components/           Interviewer3DScene, WebcamPresentationPanel (MediaPipe), CodingEnvironmentView (Monaco), ReportAndHistoryView (jsPDF), AiCoachAndPrepView
-src/utils/interviewRules  Voice analytics, presentation scoring, difficulty ladder, animation params
-src/data/seedData.ts      Personas, question bank, coding problems, report types
-interviewer.vrm           Waguri interviewer avatar (served at /models/interviewer.vrm)
-```
+- **Observable Presentation Indicators Only**: The webcam panel explicitly measures framing, approximate gaze alignment, head stability, and shoulder alignment — it never claims to detect confidence, emotion, honesty, or personality.
+- **Zero Raw Media Recording**: Video and audio processing happens locally in the browser; raw webcam frames and audio streams are never recorded or persisted.
+- **Transparent Sandbox & Scoring**: Execution badges identify the active provider (`piston`, `judge0`, or `offline-heuristic`), and the composite performance meter exposes configurable category weights (default `40 / 25 / 20 / 15`).

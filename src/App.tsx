@@ -1,16 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom';
-import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  Legend,
-  ReferenceLine,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import {
   Mic,
   MicOff,
@@ -72,6 +61,7 @@ import {
   SEED_CODING_PROBLEMS,
   INITIAL_REPORTS,
   InterviewerPersona,
+  QuestionBankItem,
   CodingProblem,
   InterviewReportRecord,
   QABreakdownItem,
@@ -176,7 +166,7 @@ const SUBTOPICS_BY_MODE: Record<InterviewMode, string[]> = {
 function InterviewWorkspace() {
   const { section } = useParams<{ section?: string }>();
   const navigate = useNavigate();
-  const { profile, isGuest, signOut } = useAuth();
+  const { profile, session, isGuest, signOut, updateProfile } = useAuth();
 
   const activePage: AppPage = VALID_SECTIONS.includes((section || 'dashboard') as AppPage)
     ? ((section || 'dashboard') as AppPage)
@@ -210,12 +200,32 @@ function InterviewWorkspace() {
     });
   }, [profile, isGuest]);
 
-  // Personas, Problems & Reports State
+  // Personas, Questions, Problems & Reports State (hydrated from localStorage + backend API/Supabase)
   const [personas, setPersonas] = useState<InterviewerPersona[]>(INTERVIEWER_PERSONAS);
+  const [questionBank, setQuestionBank] = useState<QuestionBankItem[]>(SEED_QUESTION_BANK);
   const [codingProblems, setCodingProblems] = useState<CodingProblem[]>(SEED_CODING_PROBLEMS);
   const [selectedProblem, setSelectedProblem] = useState<CodingProblem>(SEED_CODING_PROBLEMS[0]);
-  const [reports, setReports] = useState<InterviewReportRecord[]>(INITIAL_REPORTS);
-  const [selectedReport, setSelectedReport] = useState<InterviewReportRecord>(INITIAL_REPORTS[0]);
+  const [reports, setReports] = useState<InterviewReportRecord[]>(() => {
+    try {
+      const saved = window.localStorage.getItem('interviewx_reports_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+    return INITIAL_REPORTS;
+  });
+  const [selectedReport, setSelectedReport] = useState<InterviewReportRecord>(() => reports[0] || INITIAL_REPORTS[0]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('interviewx_reports_v1', JSON.stringify(reports.slice(0, 40)));
+    } catch {
+      /* ignore storage errors */
+    }
+  }, [reports]);
 
   // Interview Setup Config
   const [selectedMode, setSelectedMode] = useState<InterviewMode>('Technical');
@@ -266,7 +276,33 @@ function InterviewWorkspace() {
   };
 
   // Configurable Performance Meter Weights (Default 40 / 25 / 20 / 15)
-  const [weights, setWeights] = useState<PerformanceWeights>(DEFAULT_WEIGHTS);
+  const [weights, setWeights] = useState<PerformanceWeights>(() => {
+    try {
+      const saved = window.localStorage.getItem('interviewx_weights_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (
+          typeof parsed?.answerQuality === 'number' &&
+          typeof parsed?.communication === 'number' &&
+          typeof parsed?.technicalCorrectness === 'number' &&
+          typeof parsed?.presentation === 'number'
+        ) {
+          return parsed;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return DEFAULT_WEIGHTS;
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('interviewx_weights_v1', JSON.stringify(weights));
+    } catch {
+      /* ignore */
+    }
+  }, [weights]);
 
   // Live Interview Session State
   const [sessionActive, setSessionActive] = useState<boolean>(true);
@@ -539,9 +575,24 @@ function InterviewWorkspace() {
     setInterviewerState('Listening');
   }, []);
 
-  // Webcam Consent & Observable Presentation Metrics
-  const [consentGranted, setConsentGranted] = useState<boolean>(true);
+  // Webcam Consent (opt-in, persisted once granted) & Observable Presentation Metrics
+  const [consentGranted, setConsentGranted] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('interviewx_cam_consent') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [cameraEnabled, setCameraEnabled] = useState<boolean>(true);
+  const [profileSavedNotice, setProfileSavedNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('interviewx_cam_consent', String(consentGranted));
+    } catch {
+      /* ignore */
+    }
+  }, [consentGranted]);
   const [presentationMetrics, setPresentationMetrics] = useState<ObservablePresentationResult>({
     score: 88,
     faceStatus: 'Visible',
@@ -654,6 +705,21 @@ function InterviewWorkspace() {
       })
       .catch(() => {});
 
+    apiFetch('/api/questions')
+      .then((r) => r.json())
+      .then((data) => {
+        if (Array.isArray(data?.questions) && data.questions.length > 0) {
+          setQuestionBank(data.questions);
+        }
+        if (Array.isArray(data?.codingProblems) && data.codingProblems.length > 0) {
+          setCodingProblems(data.codingProblems);
+          setSelectedProblem((prev) =>
+            data.codingProblems.find((p: CodingProblem) => p.id === prev.id) || data.codingProblems[0]
+          );
+        }
+      })
+      .catch(() => {});
+
     apiFetch('/api/status')
       .then((r) => r.json())
       .then((data) => setBackendStatus(data))
@@ -671,6 +737,32 @@ function InterviewWorkspace() {
       })
       .catch(() => {});
   }, []);
+
+  // Hydrate persisted reports from backend/Supabase whenever auth session changes
+  useEffect(() => {
+    const headers: Record<string, string> = {};
+    if (session?.access_token) {
+      headers.Authorization = `Bearer ${session.access_token}`;
+    }
+    apiFetch('/api/reports', { headers })
+      .then((r) => r.json())
+      .then((remoteReports) => {
+        if (!Array.isArray(remoteReports) || remoteReports.length === 0) return;
+        setReports((local) => {
+          const merged = [...remoteReports];
+          for (const lr of local) {
+            if (!merged.some((rr) => rr.id === lr.id)) {
+              merged.push(lr);
+            }
+          }
+          merged.sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          );
+          return merged;
+        });
+      })
+      .catch(() => {});
+  }, [session?.access_token]);
 
   // Live voice analytics computed from current candidate answer draft
   const elapsedAnswerSeconds = Math.max(
@@ -755,44 +847,54 @@ function InterviewWorkspace() {
     modeOverride?: InterviewMode,
     topicOverride?: string,
     difficultyOverride?: DifficultyLevel,
-    questionOverride?: string
+    questionOverride?: string,
+    personaIdOverride?: string
   ) => {
     const modeToUse = modeOverride || selectedMode;
     const topicToUse = topicOverride || selectedSubTopic;
     const diffToUse = difficultyOverride || selectedDifficulty;
+    const personaToUse =
+      (personaIdOverride && personas.find((p) => p.id === personaIdOverride)) || selectedPersona;
 
     setSelectedMode(modeToUse);
     setSelectedSubTopic(topicToUse);
     setSelectedDifficulty(diffToUse);
+    if (personaToUse.id !== selectedPersona.id) {
+      setSelectedPersona(personaToUse);
+    }
 
     const matchingQuestionText =
       questionOverride ||
-      SEED_QUESTION_BANK.find(
+      questionBank.find(
         (q) =>
           q.mode === modeToUse &&
           q.difficulty === diffToUse &&
           q.topic.toLowerCase().includes(topicToUse.toLowerCase())
       )?.questionText ||
-      SEED_QUESTION_BANK.find(
+      questionBank.find(
         (q) =>
           q.mode === modeToUse &&
           q.topic.toLowerCase().includes(topicToUse.toLowerCase())
       )?.questionText ||
-      SEED_QUESTION_BANK.find((q) => q.mode === modeToUse)?.questionText ||
+      questionBank.find((q) => q.mode === modeToUse)?.questionText ||
+      questionBank[0]?.questionText ||
       SEED_QUESTION_BANK[0].questionText;
 
+    triggerBargeIn();
     setCurrentQuestion(matchingQuestionText);
-    const intro = `Hello ${candidateProfile.name.split(' ')[0]}, I'm ${selectedPersona.name} (${selectedPersona.roleTitle}). Let's begin your ${diffToUse} ${modeToUse} interview on ${topicToUse}. ${matchingQuestionText}`;
+    const intro = `Hello ${candidateProfile.name.split(' ')[0]}, I'm ${personaToUse.name} (${personaToUse.roleTitle}). Let's begin your ${diffToUse} ${modeToUse} interview on ${topicToUse}. ${matchingQuestionText}`;
     setInterviewerSpokenBanner(intro);
     setAskedQuestions([matchingQuestionText]);
     setSessionTurns([]);
     setCandidateAnswerInput('');
     setPauseTimestampsMs([]);
     setAnswerStartTime(Date.now());
+    lastKeystrokeRef.current = Date.now();
+    setCallDurationSec(0);
     setSessionActive(true);
-    setMoodTag(selectedPersona.defaultMood);
+    setMoodTag(personaToUse.defaultMood);
     go('live-room');
-    speakInterviewerText(intro, selectedPersona);
+    speakInterviewerText(intro, personaToUse);
   };
 
   // Toggle Browser SpeechRecognition STT (supports barge-in when speaking)
@@ -911,6 +1013,7 @@ function InterviewWorkspace() {
 
       let turnData: any = null;
       let streamedRawText = '';
+      let enqueuedChunksCount = 0;
       const chunker = new StreamingTextChunker({
         minFirstChunkWordsForComma: 4,
         maxFirstChunkWordsWithoutPunctuation: 14,
@@ -951,6 +1054,7 @@ function InterviewWorkspace() {
                 if (chunk.moodHint) setMoodTag(chunk.moodHint);
                 if (chunk.gestureHint) triggerInterviewerGesture(chunk.gestureHint);
                 player.enqueueChunk(chunk);
+                enqueuedChunksCount++;
               }
             },
             onMeta: (meta) => {
@@ -963,6 +1067,14 @@ function InterviewWorkspace() {
         const trailingChunks = chunker.flush();
         for (const chunk of trailingChunks) {
           player.enqueueChunk(chunk);
+          enqueuedChunksCount++;
+        }
+        // Guarantee interviewer speaks even if stream terminated with fallback meta only
+        if (enqueuedChunksCount === 0 && turnData?.spoken_reply) {
+          const fallbackChunker = new StreamingTextChunker();
+          for (const c of [...fallbackChunker.push(turnData.spoken_reply), ...fallbackChunker.flush()]) {
+            player.enqueueChunk(c);
+          }
         }
         player.markStreamComplete();
       } else {
@@ -1028,6 +1140,8 @@ function InterviewWorkspace() {
         technicalScore: turnData.technical_score,
         wpm: voiceStats.wpm,
         fillerCount: voiceStats.fillerCount,
+        fillerBreakdown: voiceStats.fillerWordsFound,
+        longPauses: voiceStats.longPausesCount,
         durationSeconds: durationSec,
         moodTag: turnData.mood_tag,
         gestureTag: turnData.gesture_tag,
@@ -1045,6 +1159,7 @@ function InterviewWorkspace() {
       setCandidateAnswerInput('');
       setPauseTimestampsMs([]);
       setAnswerStartTime(Date.now());
+      lastKeystrokeRef.current = Date.now();
     } catch (err: any) {
       if (err?.name !== 'AbortError') {
         console.error('Turn submission error:', err);
@@ -1057,6 +1172,14 @@ function InterviewWorkspace() {
 
   // End Interview & Generate Full Report
   const handleFinishAndGenerateReport = async () => {
+    try {
+      speechRecRef.current?.stop();
+    } catch {
+      /* ignore */
+    }
+    setMicListening(false);
+    triggerBargeIn();
+
     const turnsToInclude: QABreakdownItem[] =
       sessionTurns.length > 0
         ? sessionTurns
@@ -1076,6 +1199,8 @@ function InterviewWorkspace() {
               technicalScore: categoryScores.technicalCorrectness,
               wpm: liveVoiceStats.wpm || 134,
               fillerCount: liveVoiceStats.fillerCount,
+              fillerBreakdown: liveVoiceStats.fillerWordsFound,
+              longPauses: liveVoiceStats.longPausesCount,
               durationSeconds: liveVoiceStats.durationSeconds || 75,
               moodTag: 'encouraging',
               gestureTag: 'nod',
@@ -1089,6 +1214,16 @@ function InterviewWorkspace() {
     );
     const totalFillers = turnsToInclude.reduce((acc, t) => acc + t.fillerCount, 0);
     const totalDuration = turnsToInclude.reduce((acc, t) => acc + t.durationSeconds, 0);
+    const aggregatedFillers: Record<string, number> = {};
+    let totalLongPauses = 0;
+    for (const t of turnsToInclude) {
+      if (t.fillerBreakdown) {
+        for (const [word, count] of Object.entries(t.fillerBreakdown)) {
+          aggregatedFillers[word] = (aggregatedFillers[word] || 0) + count;
+        }
+      }
+      totalLongPauses += t.longPauses || 0;
+    }
 
     const sortedByScore = [...turnsToInclude].sort((a, b) => b.score - a.score);
     const strongest = sortedByScore[0];
@@ -1110,8 +1245,12 @@ function InterviewWorkspace() {
       voiceSummary: {
         avgWpm: avgWpm || 132,
         totalFillers,
-        fillerBreakdown: liveVoiceStats.fillerWordsFound,
-        longPauses: pauseTimestampsMs.filter((p) => p >= 2500).length,
+        fillerBreakdown:
+          Object.keys(aggregatedFillers).length > 0
+            ? aggregatedFillers
+            : liveVoiceStats.fillerWordsFound,
+        longPauses:
+          totalLongPauses || pauseTimestampsMs.filter((p) => p >= 2500).length,
         totalDurationSeconds: totalDuration,
         speakingConsistency: liveVoiceStats.speakingConsistency || 88,
       },
@@ -1134,8 +1273,16 @@ function InterviewWorkspace() {
     try {
       await apiFetch('/api/reports', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...newReport, userId: profile?.id || null }),
+        headers: {
+          'Content-Type': 'application/json',
+          ...(session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {}),
+        },
+        body: JSON.stringify({
+          ...newReport,
+          userId: profile?.id || null,
+          userEmail: candidateProfile.email,
+          userName: candidateProfile.name,
+        }),
       });
     } catch {
       // ignore offline error, local state updates immediately
@@ -1147,10 +1294,13 @@ function InterviewWorkspace() {
     go('reports');
   };
 
-  // Custom VRM / GLB local file upload handlers
+  // Custom VRM / GLB local file upload handlers (revoking old blob URLs cleanly)
   const handleVrmFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (customVrmUrl?.startsWith('blob:')) {
+      URL.revokeObjectURL(customVrmUrl);
+    }
     const objectUrl = URL.createObjectURL(file);
     setCustomVrmUrl(objectUrl);
   };
@@ -1158,8 +1308,19 @@ function InterviewWorkspace() {
   const handleRoomGlbUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (customRoomGlbUrl?.startsWith('blob:')) {
+      URL.revokeObjectURL(customRoomGlbUrl);
+    }
     const objectUrl = URL.createObjectURL(file);
     setCustomRoomGlbUrl(objectUrl);
+  };
+
+  const handleResetVrmAssets = () => {
+    if (customVrmUrl?.startsWith('blob:')) URL.revokeObjectURL(customVrmUrl);
+    if (customRoomGlbUrl?.startsWith('blob:')) URL.revokeObjectURL(customRoomGlbUrl);
+    setCustomVrmUrl('/interviewer.vrm');
+    setCustomRoomGlbUrl(null);
+    setModelStatusText('Waguri VRM Pipeline — interviewer.vrm active');
   };
 
   // Aggregate Dashboard Metrics
@@ -1174,20 +1335,6 @@ function InterviewWorkspace() {
   const avgCommScore = Math.round(
     reports.reduce((acc, r) => acc + r.categoryScores.communication, 0) /
       Math.max(1, reports.length)
-  );
-
-  // Chronological trend data for the Recharts dashboard chart
-  const trendData = useMemo(
-    () =>
-      [...reports]
-        .reverse()
-        .map((r) => ({
-          label: `${r.mode}: ${r.subTopic.split('&')[0].trim().slice(0, 14)}`,
-          overall: r.overallScore,
-          technical: r.categoryScores.technicalCorrectness,
-          communication: r.categoryScores.communication,
-        })),
-    [reports]
   );
 
   return (
@@ -1436,7 +1583,18 @@ function InterviewWorkspace() {
             avgOverallScore={avgOverallScore}
             avgTechScore={avgTechScore}
             avgCommScore={avgCommScore}
-            onLaunchLive={() => go('live-room')}
+            reports={reports}
+            personas={personas}
+            onLaunchLive={() => {
+              if (!sessionActive) {
+                handleStartConfiguredInterview();
+              } else {
+                go('live-room');
+              }
+            }}
+            onLaunchPresetRound={(mode, topic, difficulty, personaId) =>
+              handleStartConfiguredInterview(mode, topic, difficulty, undefined, personaId)
+            }
           />
         )}
 
@@ -2386,7 +2544,7 @@ function InterviewWorkspace() {
             reports={reports}
             selectedReport={selectedReport}
             onSelectReport={setSelectedReport}
-            onStartNewInterview={() => go('live-room')}
+            onStartNewInterview={() => handleStartConfiguredInterview()}
           />
         )}
 
@@ -2437,6 +2595,25 @@ function InterviewWorkspace() {
                     className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-[#152A4C] focus:outline-none focus:border-[#4079DA]"
                   />
                 </div>
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="text-[11px] text-slate-500">
+                    {profileSavedNotice || candidateProfile.authenticatedVia}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await updateProfile({
+                        fullName: candidateProfile.name.trim() || 'Candidate',
+                        targetRole: candidateProfile.targetRole.trim() || 'Full-Stack & AI Engineer',
+                      });
+                      setProfileSavedNotice('Profile saved');
+                      window.setTimeout(() => setProfileSavedNotice(null), 3000);
+                    }}
+                    className="px-3.5 py-1.5 bg-[#4079DA] hover:bg-[#3164BC] text-white text-xs font-semibold rounded-xl transition-colors"
+                  >
+                    Save Profile
+                  </button>
+                </div>
               </div>
 
               {/* Custom VRM & GLB Uploaders */}
@@ -2464,6 +2641,13 @@ function InterviewWorkspace() {
                       className="hidden"
                     />
                   </label>
+                  <button
+                    type="button"
+                    onClick={handleResetVrmAssets}
+                    className="px-3 py-2 bg-white hover:bg-slate-100 text-slate-600 font-medium text-xs rounded-xl border border-slate-200 transition-colors"
+                  >
+                    Reset Default
+                  </button>
                 </div>
               </div>
             </div>
@@ -2685,12 +2869,14 @@ function InterviewWorkspace() {
             candidateName={candidateProfile.name}
             candidateEmail={candidateProfile.email}
             targetRole={candidateProfile.targetRole}
-            onUpdateCandidateName={(newName) =>
-              setCandidateProfile((p) => ({ ...p, name: newName }))
-            }
+            onUpdateCandidateName={(newName) => {
+              setCandidateProfile((p) => ({ ...p, name: newName }));
+              void updateProfile({ fullName: newName });
+            }}
             reports={reports}
             sessionTurns={sessionTurns}
             askedQuestions={askedQuestions}
+            questionBank={questionBank}
             codingProblems={codingProblems}
             onStartConfiguredInterview={(mode, topic, difficulty, questionText) =>
               handleStartConfiguredInterview(mode, topic, difficulty, questionText)

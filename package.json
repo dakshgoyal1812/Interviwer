@@ -10,7 +10,8 @@
     "seed": "tsx supabase/seed.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "tsx --test ttsProviders.test.ts src/utils/interviewRules.test.ts src/utils/streamingTtsPlayer.test.ts src/utils/vrmMotionController.test.ts streamingTurnService.test.ts sandboxAdapter.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.0.0",

@@ -1,5 +1,5 @@
-import React, { useRef, useState } from 'react';
-import { apiFetch } from '../lib/api';
+import React, { useEffect, useRef, useState } from 'react';
+import { API_BASE, apiFetch } from '../lib/api';
 import {
   Send,
   Globe,
@@ -8,6 +8,8 @@ import {
   Radio,
   Sparkles,
   ExternalLink,
+  Mic,
+  MicOff,
 } from 'lucide-react';
 
 interface ChatMessage {
@@ -43,7 +45,60 @@ export const AiCoachAndPrepView: React.FC = () => {
   const [liveConnected, setLiveConnected] = useState(false);
   const [liveStatus, setLiveStatus] = useState('Idle — Click Start Live Voice Warmup to connect');
   const [liveTranscripts, setLiveTranscripts] = useState<string[]>([]);
+  const [liveWarmupInput, setLiveWarmupInput] = useState('');
+  const [liveMicListening, setLiveMicListening] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
+  const liveAudioCtxRef = useRef<AudioContext | null>(null);
+  const liveNextPlayAtRef = useRef<number>(0);
+  const liveSpeechRecRef = useRef<any>(null);
+
+  useEffect(() => {
+    return () => {
+      try {
+        wsRef.current?.close();
+      } catch {
+        /* ignore */
+      }
+      try {
+        liveSpeechRecRef.current?.stop();
+      } catch {
+        /* ignore */
+      }
+    };
+  }, []);
+
+  const playPcm24kChunk = (base64Pcm: string) => {
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!liveAudioCtxRef.current || liveAudioCtxRef.current.state === 'closed') {
+        liveAudioCtxRef.current = new AudioCtx({ sampleRate: 24000 });
+        liveNextPlayAtRef.current = 0;
+      }
+      const ctx = liveAudioCtxRef.current;
+      if (ctx.state === 'suspended') {
+        void ctx.resume().catch(() => {});
+      }
+      const binary = atob(base64Pcm);
+      const len = binary.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
+      const pcm16 = new Int16Array(bytes.buffer);
+      const audioBuf = ctx.createBuffer(1, pcm16.length, 24000);
+      const ch = audioBuf.getChannelData(0);
+      for (let i = 0; i < pcm16.length; i++) {
+        ch[i] = pcm16[i] / 32768;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(ctx.destination);
+      const startAt = Math.max(ctx.currentTime + 0.01, liveNextPlayAtRef.current);
+      src.start(startAt);
+      liveNextPlayAtRef.current = startAt + audioBuf.duration;
+    } catch {
+      /* ignore audio playback errors */
+    }
+  };
 
   const handleSendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -169,14 +224,16 @@ export const AiCoachAndPrepView: React.FC = () => {
       return;
     }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/live`);
+    const wsBase = API_BASE
+      ? API_BASE.replace(/^http/, 'ws')
+      : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
+    const ws = new WebSocket(`${wsBase}/live`);
     wsRef.current = ws;
-    setLiveStatus('Connecting to Gemini 3.8 Live Bridge...');
+    setLiveStatus('Connecting to Gemini Live Bridge...');
 
     ws.onopen = () => {
       setLiveConnected(true);
-      setLiveStatus('Connected to Live API Session — Send a warmup prompt below');
+      setLiveStatus('Connected to Live API Session — Send a warmup prompt or speak below');
       ws.send(
         JSON.stringify({
           text: 'Ask me a rapid-fire system design warmup question on distributed caching.',
@@ -187,9 +244,16 @@ export const AiCoachAndPrepView: React.FC = () => {
     ws.onmessage = (evt) => {
       try {
         const msg = JSON.parse(evt.data);
+        if (msg.inputTranscript) {
+          setLiveTranscripts((prev) => [...prev, `You: ${msg.inputTranscript}`]);
+        }
         if (msg.outputTranscript) {
           setLiveTranscripts((prev) => [...prev, `Interviewer: ${msg.outputTranscript}`]);
-        } else if (msg.message) {
+        }
+        if (msg.audio) {
+          playPcm24kChunk(msg.audio);
+        }
+        if (msg.message) {
           setLiveStatus(msg.message);
         }
       } catch {
@@ -200,6 +264,45 @@ export const AiCoachAndPrepView: React.FC = () => {
     ws.onclose = () => {
       setLiveConnected(false);
     };
+  };
+
+  const sendLiveWarmupMessage = (e?: React.FormEvent, overrideText?: string) => {
+    if (e) e.preventDefault();
+    const text = (overrideText ?? liveWarmupInput).trim();
+    if (!text || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    setLiveTranscripts((prev) => [...prev, `You: ${text}`]);
+    wsRef.current.send(JSON.stringify({ text }));
+    if (!overrideText) setLiveWarmupInput('');
+  };
+
+  const toggleLiveMicDictation = () => {
+    const SpeechRec =
+      (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRec) return;
+    if (liveMicListening) {
+      liveSpeechRecRef.current?.stop();
+      setLiveMicListening(false);
+      return;
+    }
+    try {
+      const rec = new SpeechRec();
+      rec.continuous = false;
+      rec.interimResults = false;
+      rec.lang = 'en-US';
+      liveSpeechRecRef.current = rec;
+      setLiveMicListening(true);
+      rec.onresult = (event: any) => {
+        const transcript = event.results?.[0]?.[0]?.transcript;
+        if (transcript) {
+          sendLiveWarmupMessage(undefined, transcript);
+        }
+      };
+      rec.onend = () => setLiveMicListening(false);
+      rec.onerror = () => setLiveMicListening(false);
+      rec.start();
+    } catch {
+      setLiveMicListening(false);
+    }
   };
 
   return (
@@ -396,11 +499,41 @@ export const AiCoachAndPrepView: React.FC = () => {
           </div>
           <p className="text-xs text-slate-600">{liveStatus}</p>
           {liveTranscripts.length > 0 && (
-            <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-[#152A4C] space-y-1 max-h-32 overflow-y-auto">
+            <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-[#152A4C] space-y-1 max-h-36 overflow-y-auto">
               {liveTranscripts.map((t, i) => (
                 <div key={i}>{t}</div>
               ))}
             </div>
+          )}
+          {liveConnected && (
+            <form onSubmit={sendLiveWarmupMessage} className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={toggleLiveMicDictation}
+                title="Dictate warmup answer"
+                className={`p-2 rounded-lg border text-xs transition-colors shrink-0 ${
+                  liveMicListening
+                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                {liveMicListening ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5 text-[#4079DA]" />}
+              </button>
+              <input
+                type="text"
+                value={liveWarmupInput}
+                onChange={(e) => setLiveWarmupInput(e.target.value)}
+                placeholder="Type or speak your warmup response..."
+                className="flex-1 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 text-xs text-[#152A4C] focus:outline-none focus:border-[#4079DA]"
+              />
+              <button
+                type="submit"
+                disabled={!liveWarmupInput.trim()}
+                className="px-3 py-1.5 rounded-lg bg-[#4079DA] hover:bg-[#3164BC] disabled:opacity-50 text-white text-xs font-semibold shrink-0"
+              >
+                Reply
+              </button>
+            </form>
           )}
         </div>
       </div>

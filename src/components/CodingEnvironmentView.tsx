@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../lib/api';
 import Editor, { type OnMount } from '@monaco-editor/react';
 import {
@@ -18,6 +18,7 @@ import {
   CodingProblem,
   SupportedCodeLanguage,
 } from '../data/seedData';
+import { DifficultyLevel } from '../utils/interviewRules';
 
 interface CodingEnvironmentViewProps {
   problems: CodingProblem[];
@@ -61,16 +62,42 @@ export const CodingEnvironmentView: React.FC<CodingEnvironmentViewProps> = ({
   preferredLanguage,
   onCodingEvaluated,
 }) => {
-  const [language, setLanguage] = useState<SupportedCodeLanguage>(preferredLanguage || 'python');
-  const [code, setCode] = useState<string>(selectedProblem.starterCode.python);
+  const initialLang: SupportedCodeLanguage = preferredLanguage || 'python';
+  const [language, setLanguage] = useState<SupportedCodeLanguage>(initialLang);
+  const [code, setCode] = useState<string>(
+    selectedProblem.starterCode[initialLang] || selectedProblem.starterCode.python
+  );
   const [verbalApproach, setVerbalApproach] = useState<string>(
-    'I will use a single-pass hash map storing each element and index so we can check for the target complement in O(1) time, giving O(n) overall time and O(n) space.'
+    selectedProblem.id === 'prob-two-sum'
+      ? 'I will use a single-pass hash map storing each element and index so we can check for the target complement in O(1) time, giving O(n) overall time and O(n) space.'
+      : ''
   );
   const [isRecordingApproach, setIsRecordingApproach] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [isGeneratingProblem, setIsGeneratingProblem] = useState(false);
   const [genTopic, setGenTopic] = useState('Trees & Graphs');
+  const [genDifficulty, setGenDifficulty] = useState<DifficultyLevel>('Medium');
+  const [syncedNotice, setSyncedNotice] = useState<string | null>(null);
+  const speechRecRef = useRef<any>(null);
+  const codeEditedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (preferredLanguage && !codeEditedRef.current) {
+      setLanguage(preferredLanguage);
+      setCode(selectedProblem.starterCode[preferredLanguage] || selectedProblem.starterCode.python);
+    }
+  }, [preferredLanguage, selectedProblem]);
+
+  useEffect(() => {
+    return () => {
+      try {
+        speechRecRef.current?.stop();
+      } catch {
+        /* ignore */
+      }
+    };
+  }, []);
 
   const [runResult, setRunResult] = useState<{
     sandboxProvider: string;
@@ -99,9 +126,16 @@ export const CodingEnvironmentView: React.FC<CodingEnvironmentViewProps> = ({
 
   const handleProblemSwitch = (prob: CodingProblem) => {
     onSelectProblem(prob);
+    codeEditedRef.current = false;
     setCode(prob.starterCode[language] || prob.starterCode.python);
+    setVerbalApproach(
+      prob.id === 'prob-two-sum'
+        ? 'I will use a single-pass hash map storing each element and index so we can check for the target complement in O(1) time, giving O(n) overall time and O(n) space.'
+        : ''
+    );
     setRunResult(null);
     setAiEvaluation(null);
+    setSyncedNotice(null);
   };
 
   // Keep Monaco keyboard focus handling; editor instance lifecycle is managed by the wrapper.
@@ -111,6 +145,7 @@ export const CodingEnvironmentView: React.FC<CodingEnvironmentViewProps> = ({
 
   const handleLanguageChange = (newLang: SupportedCodeLanguage) => {
     setLanguage(newLang);
+    codeEditedRef.current = false;
     setCode(selectedProblem.starterCode[newLang] || '');
     setRunResult(null);
   };
@@ -123,19 +158,30 @@ export const CodingEnvironmentView: React.FC<CodingEnvironmentViewProps> = ({
       return;
     }
     if (isRecordingApproach) {
+      try {
+        speechRecRef.current?.stop();
+      } catch {
+        /* ignore */
+      }
       setIsRecordingApproach(false);
       return;
     }
     try {
       const rec = new SpeechRec();
-      rec.continuous = false;
+      rec.continuous = true;
       rec.interimResults = false;
       rec.lang = 'en-US';
+      speechRecRef.current = rec;
       setIsRecordingApproach(true);
       rec.onresult = (event: any) => {
-        const transcript = event.results?.[0]?.[0]?.transcript;
-        if (transcript) {
-          setVerbalApproach((prev) => (prev ? `${prev} ${transcript}` : transcript));
+        let transcript = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          if (event.results[i].isFinal) {
+            transcript += (event.results[i]?.[0]?.transcript || '') + ' ';
+          }
+        }
+        if (transcript.trim()) {
+          setVerbalApproach((prev) => (prev ? `${prev} ${transcript.trim()}` : transcript.trim()));
         }
       };
       rec.onend = () => setIsRecordingApproach(false);
@@ -211,6 +257,9 @@ export const CodingEnvironmentView: React.FC<CodingEnvironmentViewProps> = ({
         complexityEvaluation: `${evalData.detectedTimeComplexity} time · ${evalData.detectedSpaceComplexity} space — ${evalData.summaryFeedback}`,
         aiCodeScore: evalData.overallCodeScore,
       });
+      setSyncedNotice(
+        `Synced ${evalData.overallCodeScore}/100 to your live Performance Meter & next Interview Report.`
+      );
     } catch (e) {
       console.error('Evaluation error:', e);
     } finally {
@@ -226,7 +275,7 @@ export const CodingEnvironmentView: React.FC<CodingEnvironmentViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           topic: genTopic,
-          difficulty: 'Medium',
+          difficulty: genDifficulty,
         }),
       });
       const newProb: CodingProblem = await resp.json();
@@ -256,9 +305,20 @@ export const CodingEnvironmentView: React.FC<CodingEnvironmentViewProps> = ({
                 className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs text-[#152A4C] focus:outline-none focus:border-[#4079DA]"
               >
                 <option value="Arrays & Hashing">Arrays &amp; Hashing</option>
+                <option value="Strings & Sliding Window">Strings &amp; Sliding Window</option>
                 <option value="Trees & Graphs">Trees &amp; Graphs</option>
                 <option value="Dynamic Programming">Dynamic Programming</option>
                 <option value="Stacks & Queues">Stacks &amp; Queues</option>
+              </select>
+              <select
+                aria-label="New Problem Difficulty"
+                value={genDifficulty}
+                onChange={(e) => setGenDifficulty(e.target.value as DifficultyLevel)}
+                className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs text-[#152A4C] focus:outline-none focus:border-[#4079DA]"
+              >
+                <option value="Easy">Easy</option>
+                <option value="Medium">Medium</option>
+                <option value="Hard">Hard</option>
               </select>
               <button
                 type="button"
@@ -440,7 +500,10 @@ export const CodingEnvironmentView: React.FC<CodingEnvironmentViewProps> = ({
               language={MONACO_LANGUAGE[language]}
               value={code}
               theme="interviewx-light"
-              onChange={(value) => setCode(value ?? '')}
+              onChange={(value) => {
+                codeEditedRef.current = true;
+                setCode(value ?? '');
+              }}
               beforeMount={(monaco) => {
                 monaco.editor.defineTheme('interviewx-light', {
                   base: 'vs',
@@ -584,6 +647,11 @@ export const CodingEnvironmentView: React.FC<CodingEnvironmentViewProps> = ({
                 </ul>
               </div>
             </div>
+            {syncedNotice && (
+              <div className="text-[11px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5">
+                {syncedNotice}
+              </div>
+            )}
           </div>
         )}
       </div>
